@@ -31,6 +31,7 @@ def phone_symbol(phone: str, stress: int) -> str:
 
 def text_to_phrases(text: str, g2p: G2P) -> Phrases:
     phrases = normalize(text, known_word=lambda w: w in g2p.lexicon)
+    g2p.prefetch(w for p in phrases for w in p.words)  # batch the neural G2P
     out = []
     for p in phrases:
         words = [(w, pron) for w in p.words if (pron := g2p(w))]

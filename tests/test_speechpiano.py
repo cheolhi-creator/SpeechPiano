@@ -42,9 +42,15 @@ class G2PTest(unittest.TestCase):
             self.assertEqual(" ".join(letters_to_sounds(word)), expected, word)
 
     def test_lexicon_and_stress(self):
-        g2p = G2P()
+        g2p = G2P(neural=False)  # rules only
         self.assertEqual(format_pron(g2p("hello")), "HH AH0 L OW1")
         self.assertEqual(format_pron(g2p("robot")), "R AA1 B AH0 T")
+
+    def test_neural_g2p_when_available(self):
+        g2p = G2P()
+        if g2p.neural is None:
+            self.skipTest("G2P weights not trained")
+        self.assertEqual(format_pron(g2p("robot")), "R OW1 B AA2 T")  # CMUdict's pronunciation
 
     def test_spelling_patterns(self):
         cases = {"dead": "D EH D", "leaving": "L IY V IH NG", "breath": "B R EH TH",

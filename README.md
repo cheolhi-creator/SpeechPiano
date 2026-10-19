@@ -23,7 +23,7 @@ tts.say("Testing, one two three.")           # play (winsound on Windows)
 print(tts.phonemize("Speech synthesis"))     # S P IY1 CH / S IH1 N TH AH0 S IH0 S
 tts.synthesize_phonemes("HH AH0 L OW1 / W ER1 L D .")  # raw ARPAbet
 tts.lexicon.add("gif", "JH IH1 F")          # custom pronunciations
-tts.lexicon.load_cmudict("cmudict.dict")     # optional full dictionary
+TTS(cmudict=None)                            # dictionary-free (default loads data/cmudict/cmudict.dict if present)
 ```
 
 ```
@@ -34,7 +34,7 @@ python -m speechpiano "Hello world." --play
 | Stage | Module | What it does |
 |---|---|---|
 | Normalization | `normalize.py` | numbers, years, currency, %, ordinals, abbreviations, acronyms, phrase splitting |
-| G2P | `lexicon.py`, `g2p.py` | ~250-word exception lexicon + ~355 context-sensitive letter-to-sound rules (NRL style), -s/-ed/-ing/-ies forms of lexicon words, table-driven stress (stress-neutral suffixes stripped, penult/antepenult/final suffix classes, unstressed prefixes; right for ~85% of CMUdict polysyllables given correct phones) with unstressed-vowel reduction; "the" becomes DH IY before a vowel |
+| G2P | `lexicon.py`, `g2p.py` | ~250-word exception lexicon + ~355 context-sensitive letter-to-sound rules (NRL style), -s/-ed/-ing/-ies forms of lexicon words, table-driven stress (stress-neutral suffixes stripped, penult/antepenult/final suffix classes, unstressed prefixes; right for ~85% of CMUdict polysyllables given correct phones) with unstressed-vowel reduction; "the" becomes DH IY before a vowel. Order: built-in lexicon → CMUdict (loaded by default when present) → `g2p_neural.py` → rules. `g2p_neural.py`: a 5.6M-parameter transformer trained on CMUdict (`tools/g2p/train_g2p.py`), run in batched numpy; on 2,429 unseen CMUdict words it gets 58.6% fully right (63.0% ignoring stress, 10.7% PER) vs 31.3% / 38.5% / 18.0% for the rules. It's used only when `data/g2p/g2p_transformer.npz` exists |
 | Prosody | `prosody.py` | Klatt-style durations (stress, clusters, phrase-final lengthening, vowel lengthening before voiced consonants, aspiration), F0 baseline declination, pitch accents, terminal fall/rise |
 | Synthesis | `synth.py` | Rosenberg glottal source, jitter/vibrato, aspiration, cascade F1–F5 + nasal pole/zero, parallel frication branch, place-dependent stop bursts and loci (velar locus follows the vowel), unreleased stops in clusters, smoothed parameter tracks for coarticulation |
 | Output | `wav.py` | 16-bit PCM WAV writer, playback |
@@ -180,7 +180,8 @@ Word error rate (Whisper):
 | Real recordings (ceiling) | — | — | 0.5% |
 | Real recordings through HiFi-GAN (`tools/eval_ceiling.py`) | — | — | 0.5% |
 | Neural (final, step 100k; learned prosody) | 3.2% | 0.0% | 1.9% |
-| Formant | 0.0% | 6.6% | 2.9% |
+| Formant (CMUdict + neural G2P, default) | 0.0% | 5.5% | 3.4% |
+| Formant, rules only (no dictionary or G2P model) | 0.0% | 6.6% | 2.9% |
 | Formant, before the letter-to-sound work | 1.6% | 13.2% | 2.9% |
 | Formant, before the consonant/transition work | 4.8% | 22.0% | 5.3% |
 
@@ -201,7 +202,8 @@ and unstressed vowels heard as a schwa don't count as errors:
 | Real recordings (ceiling) | — | — | 4.3% |
 | Real recordings through HiFi-GAN | — | — | 4.3% |
 | Neural (final, step 100k) | 5.1% | 3.9% | 5.3% |
-| Formant | 25.9% | 19.2% | 12.1% |
+| Formant (CMUdict + neural G2P, default) | 23.9% | 17.7% | 7.1% |
+| Formant, rules only | 25.9% | 19.2% | 12.1% |
 
 ```
 python tools/phoneme_eval.py samples/wer/<folder> [...]   # rescore eval_wer.py output

@@ -572,6 +572,22 @@ class G2P:
     def __init__(self, lexicon: Lexicon | None = None, neural="auto"):
         self.lexicon = lexicon or Lexicon()
         self.neural = _load_neural(neural)
+        self._neural_cache: dict[str, Pron | None] = {}
+
+    def _needs_model(self, word: str) -> bool:
+        w = word.lower()
+        return (self.neural is not None and w.isalpha() and w.isascii() and w not in self._neural_cache
+                and self.lexicon.get(w) is None and self._inflected(w) is None)
+
+    def prefetch(self, words) -> None:
+        """Run the neural model once, batched, for every word in ``words`` that will need it.
+        Optional: __call__ works without it, one word at a time."""
+        todo = sorted({w.lower() for w in words if self._needs_model(w)})
+        for i in range(0, len(todo), 64):
+            chunk = todo[i:i + 64]
+            for w, syms in zip(chunk, self.neural.symbols_batch(chunk)):
+                pron = self.neural.to_pron(syms)
+                self._neural_cache[w] = pron if any(s >= 0 for _, s in pron) else None  # needs a vowel
 
     def __call__(self, word: str) -> Pron:
         pron = self.lexicon.get(word)
@@ -580,10 +596,11 @@ class G2P:
         pron = self._inflected(word.lower())
         if pron is not None:
             return pron
-        if self.neural is not None and word.isalpha() and word.isascii():
-            pron = self.neural(word)
-            if pron and any(s >= 0 for _, s in pron):  # sanity: at least one vowel
-                return pron
+        if self._needs_model(word):
+            self.prefetch([word])
+        pron = self._neural_cache.get(word.lower())
+        if pron is not None:
+            return list(pron)
         return assign_stress(word, fix_suffix_voicing(word, letters_to_sounds(word)))
 
     def _inflected(self, w: str) -> Pron | None:

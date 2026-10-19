@@ -299,9 +299,27 @@ class Lexicon:
         self._entries[word.lower()] = parse_pron(pron) if isinstance(pron, str) else list(pron)
 
     def load_cmudict(self, path: str | Path, overwrite: bool = False) -> int:
-        """Merge a CMUdict-format file (``WORD  PH1 PH2 ...``). Returns entries added."""
+        """Merge a CMUdict-format file (``WORD  PH1 PH2 ...``). Returns entries added.
+        The file is parsed once per process (~2 s) and cached; later loads only merge."""
         added = 0
-        with open(path, encoding="latin-1") as f:
+        for word, pron in _parsed_cmudict(path):
+            if overwrite or word not in self._entries:
+                self._entries[word] = pron
+                added += 1
+        return added
+
+
+_CMUDICT_CACHE: dict = {}
+
+
+def _parsed_cmudict(path) -> list[tuple[str, Pron]]:
+    """(word, pron) pairs in file order, alternates skipped and apostrophes dropped.
+    The prons are shared between lexicons; Lexicon.get returns copies."""
+    p = Path(path).resolve()
+    key = (str(p), p.stat().st_mtime_ns)
+    if key not in _CMUDICT_CACHE:
+        pairs = []
+        with open(p, encoding="latin-1") as f:
             for line in f:
                 if not line.strip() or line.startswith(";;;"):
                     continue
@@ -309,11 +327,9 @@ class Lexicon:
                 word = word.lower()
                 if "(" in word:  # alternate pronunciations: keep the first
                     continue
-                word = word.replace("'", "")
-                if overwrite or word not in self._entries:
-                    try:
-                        self._entries[word] = parse_pron(pron)
-                    except ValueError:
-                        continue
-                    added += 1
-        return added
+                try:
+                    pairs.append((word.replace("'", ""), parse_pron(pron)))
+                except ValueError:
+                    continue
+        _CMUDICT_CACHE[key] = pairs
+    return _CMUDICT_CACHE[key]

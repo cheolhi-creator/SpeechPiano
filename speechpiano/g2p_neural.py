@@ -44,75 +44,97 @@ def _sinusoid(n, d):
 
 
 class NeuralG2P:
-    """Greedy decoding of the exported transformer. Returns [(phone, stress)] like G2P."""
+    """Greedy decoding of the exported transformer, batched: all words of a batch are
+    decoded in lockstep, so each step reads the weights from memory once for all of
+    them (single-word decoding is memory-bound). Returns [(phone, stress)] like G2P."""
 
     def __init__(self, weights: str | Path = DEFAULT_WEIGHTS):
         z = np.load(weights)
         self.cfg = json.loads(str(z["config"]))
-        self.w = {k: z[k] for k in z.files if k != "config"}
+        # Linear weights stored transposed and contiguous: x @ W is the hot path.
+        self.w = {k: (np.ascontiguousarray(z[k].T) if k.endswith(".weight") and z[k].ndim == 2
+                      and not k.endswith("_emb.weight") else z[k]) for k in z.files if k != "config"}
         self.d, self.h = self.cfg["d"], self.cfg["heads"]
+        self.dk = self.d // self.h
         self.pe = _sinusoid(64, self.d)
 
     def _lin(self, x, name):
-        return x @ self.w[f"{name}.weight"].T + self.w[f"{name}.bias"]
+        return x @ self.w[f"{name}.weight"] + self.w[f"{name}.bias"]
 
     def _ln(self, x, name):
         return _layer_norm(x, self.w[f"{name}.weight"], self.w[f"{name}.bias"])
 
-    def _attn(self, x, mem, name, mask):
-        dk = self.d // self.h
-        heads = lambda t: t.reshape(t.shape[0], self.h, dk).transpose(1, 0, 2)  # noqa: E731
-        q, k, v = heads(self._lin(x, f"{name}.q")), heads(self._lin(mem, f"{name}.k")), heads(self._lin(mem, f"{name}.v"))
-        att = q @ k.transpose(0, 2, 1) / np.sqrt(dk)
-        if mask is not None:
-            att = np.where(mask, -1e9, att)
+    def _heads(self, t):  # B, T, d -> B, h, T, dk
+        return t.reshape(t.shape[0], t.shape[1], self.h, self.dk).transpose(0, 2, 1, 3)
+
+    def _attend(self, q, k, v, key_pad=None):  # q: B,h,Tq,dk; k,v: B,h,Tk,dk; key_pad: B,Tk
+        att = q @ k.transpose(0, 1, 3, 2) / np.sqrt(self.dk)
+        if key_pad is not None:
+            att = np.where(key_pad[:, None, None, :], -1e9, att)
         att = np.exp(att - att.max(-1, keepdims=True))
         att /= att.sum(-1, keepdims=True)
-        out = (att @ v).transpose(1, 0, 2).reshape(x.shape[0], self.d)
-        return self._lin(out, f"{name}.o")
+        out = att @ v
+        return out.transpose(0, 2, 1, 3).reshape(q.shape[0], q.shape[2], self.d)
 
     def _ffn(self, x, name):
         return self._lin(np.maximum(self._lin(x, f"{name}.ff1"), 0.0), f"{name}.ff2")
 
-    def _encode(self, ids):
-        x = self.w["src_emb.weight"][ids] * np.sqrt(self.d) + self.pe[: len(ids)]
+    def _encode(self, ids, pad):  # ids, pad: B, L
+        x = self.w["src_emb.weight"][ids] * np.sqrt(self.d) + self.pe[: ids.shape[1]]
         for i in range(self.cfg["layers"]):
             p = f"enc.{i}"
             h = self._ln(x, f"{p}.ln1")
-            x = x + self._attn(h, h, f"{p}.att", None)
+            q, k, v = (self._heads(self._lin(h, f"{p}.att.{n}")) for n in "qkv")
+            x = x + self._lin(self._attend(q, k, v, pad), f"{p}.att.o")
             x = x + self._ffn(self._ln(x, f"{p}.ln3"), p)
         return self._ln(x, "enc_ln")
 
-    def _decode_last(self, ys, mem):
-        T = len(ys)
-        y = self.w["tgt_emb.weight"][ys] * np.sqrt(self.d) + self.pe[:T]
-        causal = np.triu(np.ones((T, T), dtype=bool), 1)[None]
-        for i in range(self.cfg["layers"]):
-            p = f"dec.{i}"
-            h = self._ln(y, f"{p}.ln1")
-            y = y + self._attn(h, h, f"{p}.att", causal)
-            y = y + self._attn(self._ln(y, f"{p}.ln2"), mem, f"{p}.xatt", None)
-            y = y + self._ffn(self._ln(y, f"{p}.ln3"), p)
-        return self._lin(self._ln(y[-1:], "dec_ln"), "out")[0]
+    def symbols_batch(self, words: list[str], max_len: int = 40) -> list[list[str]]:
+        """Phoneme symbols (e.g. "AH0", "K") for each word."""
+        seqs = [encode_word(w) or [UNK] for w in words]
+        if not seqs:
+            return []
+        L = max(map(len, seqs))
+        ids = np.array([s + [PAD] * (L - len(s)) for s in seqs])
+        pad = ids == PAD
+        mem = self._encode(ids, pad)
+        layers = self.cfg["layers"]
+        cross = [(self._heads(self._lin(mem, f"dec.{i}.xatt.k")), self._heads(self._lin(mem, f"dec.{i}.xatt.v")))
+                 for i in range(layers)]
+        cache = [([], []) for _ in range(layers)]
+        B = len(seqs)
+        token = np.full(B, BOS)
+        out = [[] for _ in range(B)]
+        done = np.zeros(B, dtype=bool)
+        for pos in range(max_len):
+            y = self.w["tgt_emb.weight"][token][:, None, :] * np.sqrt(self.d) + self.pe[pos]
+            for i in range(layers):
+                p = f"dec.{i}"
+                h = self._ln(y, f"{p}.ln1")
+                q = self._heads(self._lin(h, f"{p}.att.q"))
+                cache[i][0].append(self._heads(self._lin(h, f"{p}.att.k")))
+                cache[i][1].append(self._heads(self._lin(h, f"{p}.att.v")))
+                k, v = np.concatenate(cache[i][0], 2), np.concatenate(cache[i][1], 2)
+                y = y + self._lin(self._attend(q, k, v), f"{p}.att.o")
+                q = self._heads(self._lin(self._ln(y, f"{p}.ln2"), f"{p}.xatt.q"))
+                y = y + self._lin(self._attend(q, *cross[i], pad), f"{p}.xatt.o")
+                y = y + self._ffn(self._ln(y, f"{p}.ln3"), p)
+            token = self._lin(self._ln(y[:, 0], "dec_ln"), "out").argmax(-1)
+            for b in np.nonzero(~done)[0]:
+                if token[b] == EOS:
+                    done[b] = True
+                elif token[b] > UNK:
+                    out[b].append(PHONES[token[b]])
+            if done.all():
+                break
+        return out
 
     def symbols(self, word: str, max_len: int = 40) -> list[str]:
-        ids = encode_word(word)
-        if not ids:
-            return []
-        mem = self._encode(np.array(ids))
-        ys = [BOS]
-        for _ in range(max_len):
-            nxt = int(np.argmax(self._decode_last(np.array(ys), mem)))
-            if nxt == EOS:
-                break
-            ys.append(nxt)
-        return [PHONES[i] for i in ys[1:] if i > UNK]
+        return self.symbols_batch([word], max_len)[0] if word else []
+
+    @staticmethod
+    def to_pron(symbols: list[str]):
+        return [(s[:-1], int(s[-1])) if s[-1] in "012" else (s, -1) for s in symbols]
 
     def __call__(self, word: str):
-        out = []
-        for s in self.symbols(word):
-            if s[-1] in "012":
-                out.append((s[:-1], int(s[-1])))
-            else:
-                out.append((s, -1))
-        return out
+        return self.to_pron(self.symbols(word))

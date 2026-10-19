@@ -192,6 +192,8 @@ def main():
     ap.add_argument("--steps", type=int, default=12000)
     ap.add_argument("--batch", type=int, default=512)
     ap.add_argument("--eval-only", action="store_true")
+    ap.add_argument("--resume", action="store_true", help="continue from the saved checkpoint")
+    ap.add_argument("--lr", type=float, default=1e-3, help="peak learning rate")
     args = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     OUT.mkdir(parents=True, exist_ok=True)
@@ -207,12 +209,18 @@ def main():
 
     model = G2PTransformer().to(dev)
     ckpt = OUT / "g2p_transformer.pt"
+    if args.resume:
+        model.load_state_dict(torch.load(ckpt, map_location=dev, weights_only=False)["model"])
+        print("resumed weights from", ckpt, flush=True)
     if not args.eval_only:
         print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.1f}M parameters", flush=True)
         opt = torch.optim.AdamW(model.parameters(), lr=1.0, betas=(0.9, 0.98), weight_decay=0.01)
-        warm = 2000
-        sched = torch.optim.lr_scheduler.LambdaLR(
-            opt, lambda s: 1e-3 * min((s + 1) / warm, math.sqrt(warm / (s + 1))))
+        warm = 500 if args.resume else 2000
+        if args.resume:  # short warmup, then cosine decay to zero over the run
+            lr_at = lambda s: args.lr * min((s + 1) / warm, 0.5 * (1 + math.cos(math.pi * min(s, args.steps) / args.steps)))  # noqa: E731
+        else:
+            lr_at = lambda s: args.lr * min((s + 1) / warm, math.sqrt(warm / (s + 1)))  # noqa: E731
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
         step, best, t0 = 0, -1.0, time.time()
         while step < args.steps:
             model.train()

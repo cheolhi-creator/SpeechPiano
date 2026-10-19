@@ -23,15 +23,22 @@ from .wav import play, write_wav
 __all__ = ["TTS", "Lexicon", "G2P", "normalize"]
 __version__ = "0.1.0"
 
+DEFAULT_CMUDICT = Path(__file__).resolve().parents[1] / "data" / "cmudict" / "cmudict.dict"
+
 
 class TTS:
     def __init__(self, sample_rate: int = 16000, pitch: float = 110.0, rate: float = 1.0,
-                 expressiveness: float = 1.0, lexicon: Lexicon | None = None, seed: int | None = 0):
+                 expressiveness: float = 1.0, lexicon: Lexicon | None = None, seed: int | None = 0,
+                 cmudict: str | Path | None = "auto"):
         """
         sample_rate: output rate in Hz (8000 or higher).
         pitch: baseline voice pitch in Hz (~110 male, ~200 for a higher voice).
         rate: speaking-rate multiplier (2.0 = twice as fast).
         expressiveness: scales pitch accents and question rises.
+        cmudict: "auto" loads data/cmudict/cmudict.dict when present, None stays
+        dictionary-free, or a path. Pronunciation order: built-in lexicon, then CMUdict,
+        then the neural G2P model (if trained), then letter-to-sound rules. Ignored when
+        ``lexicon`` is passed.
         """
         if sample_rate < 8000:
             raise ValueError("sample_rate must be at least 8000 Hz")
@@ -39,13 +46,21 @@ class TTS:
         self.pitch = pitch
         self.rate = rate
         self.expressiveness = expressiveness
-        self.lexicon = lexicon or Lexicon()
+        if lexicon is None:
+            lexicon = Lexicon()
+            path = DEFAULT_CMUDICT if cmudict == "auto" else cmudict
+            if path and Path(path).exists():
+                lexicon.load_cmudict(path)  # keeps built-in entries; adds the rest
+            elif cmudict not in ("auto", None):
+                raise FileNotFoundError(f"CMUdict not found: {path}")
+        self.lexicon = lexicon
         self.g2p = G2P(self.lexicon)
         self.seed = seed
 
     # -- front end -------------------------------------------------------------------
     def _phrases(self, text: str) -> list[tuple[list[tuple[str, Pron]], str]]:
         phrases = normalize(text, known_word=lambda w: w in self.lexicon)
+        self.g2p.prefetch(w for p in phrases for w in p.words)  # batch the neural G2P
         out = []
         for p in phrases:
             words = [(w, self.g2p(w)) for w in p.words]
