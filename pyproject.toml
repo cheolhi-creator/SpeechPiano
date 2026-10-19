@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "speechpiano"
+version = "0.1.0"
+description = "A from-scratch rule-based (formant) text-to-speech library"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+fast = ["scipy"]
+
+[project.scripts]
+speechpiano = "speechpiano.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["speechpiano*"]  # includes speechpiano.neural and speechpiano.piano
+
+[tool.setuptools.package-data]
+"speechpiano.neural" = ["*.json"]  # duration_caps.json

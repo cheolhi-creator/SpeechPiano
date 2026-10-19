@@ -1,0 +1,263 @@
+"""Neural backend: SpeechPiano front end + FastSpeech2-style acoustic model + HiFi-GAN.
+
+Vocoders: "nsf_env" (default when present: NSF-HiFi-GAN that rebuilds harmonics from the
+plan's F0 and reads only the mel's spectral envelope, clean at any pitch), "nsf" (NSF on
+the full mel), and "hifigan" (pretrained LJSpeech HiFi-GAN; pitch is softly kept within
+the range it handles). Train the NSF ones with tools/neural/train_vocoder.py.
+
+    >>> from speechpiano.neural import NeuralTTS
+    >>> tts = NeuralTTS()
+    >>> tts.save("Hello world.", "hello.wav")                    # learned prosody
+    >>> tts.save("Hello world.", "rules.wav", durations="rules", pitch="rules")
+    >>> plan = tts.plan("Hello world.")                          # editable prosody
+    >>> plan.frames[plan.index("OW1")] += 10                     # hold the vowel longer
+    >>> plan.f0_hz *= 1.2                                        # raise the pitch
+    >>> audio = tts.render(plan)
+    >>> tts.save("La la la.", "high.wav", pitch_shift=12)        # clean with the default vocoder
+"""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .. import prosody as rule_prosody
+from ..wav import play, write_wav
+from .audio import FRAME_MS, SAMPLE_RATE
+from .model import AcousticConfig, AcousticModel, expand_token_values, smooth_frames
+from .symbols import BOS, EOS, SYMBOL_ID, make_g2p, phrases_to_symbols, text_to_phrases
+from .nsf_vocoder import NSFHiFiGAN, is_nsf_checkpoint
+from .vocoder import HiFiGAN
+
+ROOT = Path(__file__).resolve().parents[2]
+# "pitchft": the base model fine-tuned on formant-preserving pitch-shifted copies of LJSpeech
+# (tools/neural/make_shifted.py). At +12 semitones it cuts phoneme errors from 8-10% to
+# 5-8%, with no measurable loss at normal pitch. It's the default when present.
+ACOUSTIC_MODELS = {"base": ROOT / "data" / "checkpoints" / "acoustic_latest.pt",
+                   "pitchft": ROOT / "data" / "checkpoints" / "acoustic_pitchft_latest.pt"}
+DEFAULT_ACOUSTIC = "pitchft" if ACOUSTIC_MODELS["pitchft"].exists() else "base"
+DEFAULT_VOCODER = ROOT / "data" / "hifigan" / "generator.ckpt"
+DEFAULT_NSF_VOCODER = ROOT / "data" / "checkpoints" / "nsf_hifigan.pt"
+VOCODERS = {"hifigan": DEFAULT_VOCODER, "nsf": DEFAULT_NSF_VOCODER,
+            "nsf_env": ROOT / "data" / "checkpoints" / "nsf_env_hifigan.pt"}
+# The envelope NSF vocoder is the default when present: it builds harmonics from the plan's
+# F0, so it stays clean at any pitch, and on real recordings it matches HiFi-GAN
+# (WER 0.5%, PER 4.0% vs 4.3%). HiFi-GAN is the fallback.
+DEFAULT_VOCODER_NAME = "nsf_env" if VOCODERS["nsf_env"].exists() else "hifigan"
+DEFAULT_CMUDICT = ROOT / "data" / "cmudict" / "cmudict.dict"
+
+__all__ = ["NeuralTTS", "Plan", "soft_limit_pitch"]
+
+# Per-phoneme 95th-percentile durations (frames) of the LJSpeech speaker; see plan().
+DURATION_CAPS: dict[str, int] = json.loads(
+    (Path(__file__).with_name("duration_caps.json")).read_text(encoding="utf-8"))["caps"]
+
+# The pretrained vocoder learned pitch from LJSpeech (5th-95th percentile 144-320 Hz);
+# well above that it can't build clean harmonics and the voice turns hissy.
+DEFAULT_PITCH_GUARD = (140.0, 320.0)
+
+
+def soft_limit_pitch(f0_hz: np.ndarray, lo: float, hi: float, headroom_semitones: float = 2.0) -> np.ndarray:
+    """Leave pitch inside [lo, hi] untouched; compress anything outside with a tanh
+    knee so it can overshoot by at most ``headroom_semitones``."""
+    lf = np.log(np.maximum(f0_hz, 1.0))
+    s = headroom_semitones * math.log(2) / 12
+    l_lo, l_hi = math.log(lo), math.log(hi)
+    lf = np.where(lf > l_hi, l_hi + s * np.tanh((lf - l_hi) / s), lf)
+    lf = np.where(lf < l_lo, l_lo - s * np.tanh((l_lo - lf) / s), lf)
+    return np.exp(lf)
+
+
+@dataclass
+class Plan:
+    """Everything the decoder needs; edit ``frames`` / ``f0_hz`` before ``render``."""
+    symbols: list[str]
+    frames: np.ndarray  # frames per token (one frame = FRAME_MS ms)
+    f0_hz: np.ndarray  # pitch per frame, len == frames.sum()
+
+    def index(self, symbol: str, occurrence: int = 0) -> int:
+        hits = [i for i, s in enumerate(self.symbols) if s == symbol]
+        return hits[occurrence]
+
+    def set_frames(self, i: int, n: int) -> None:
+        """Change token i's length, stretching its pitch contour to match."""
+        bounds = np.concatenate([[0], np.cumsum(self.frames)])
+        a, b = bounds[i], bounds[i + 1]
+        seg = self.f0_hz[a:b] if b > a else self.f0_hz[max(0, a - 1):a + 1]
+        new = np.interp(np.linspace(0, 1, n), np.linspace(0, 1, max(len(seg), 1)), seg) if n else seg[:0]
+        self.f0_hz = np.concatenate([self.f0_hz[:a], new, self.f0_hz[b:]])
+        self.frames = self.frames.copy()
+        self.frames[i] = n
+
+    @property
+    def seconds(self) -> float:
+        return float(self.frames.sum()) * FRAME_MS / 1000.0
+
+
+class NeuralTTS:
+    sample_rate = SAMPLE_RATE
+
+    def __init__(self, checkpoint: str | Path = DEFAULT_ACOUSTIC, vocoder: str | Path = DEFAULT_VOCODER_NAME,
+                 cmudict: str | Path | None = DEFAULT_CMUDICT, device: str | torch.device | None = None,
+                 acoustic: AcousticModel | None = None, stats: dict | None = None,
+                 pitch_guard: tuple[float, float] | None | str = "auto"):
+        """checkpoint: "pitchft" (default when present), "base", or a checkpoint path.
+        vocoder: "nsf_env" (default when present: NSF on the mel's envelope only), "nsf",
+        "hifigan", or a checkpoint path.
+        pitch_guard: (low, high) Hz range the vocoder handles cleanly; pitch outside it
+        is softly compressed at render time. None disables it; "auto" uses
+        DEFAULT_PITCH_GUARD for HiFi-GAN and nothing for the NSF vocoder."""
+        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.g2p = make_g2p(cmudict if cmudict and Path(cmudict).exists() else None)
+        if acoustic is None:
+            checkpoint = ACOUSTIC_MODELS.get(str(checkpoint), checkpoint)
+            ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            acoustic = AcousticModel(AcousticConfig(**ck["config"]))
+            acoustic.load_state_dict(ck["model"])
+            stats = ck["stats"]
+        if stats is None:
+            raise ValueError("stats are required when passing an acoustic model directly")
+        self.acoustic = acoustic.to(self.device)
+        self.stats = stats
+        path = VOCODERS.get(str(vocoder), vocoder)
+        if not Path(path).exists():
+            raise FileNotFoundError(f"vocoder checkpoint {path} not found"
+                                    + (" (train it with tools/neural/train_vocoder.py)" if str(vocoder).startswith("nsf") else ""))
+        self.nsf = is_nsf_checkpoint(path)
+        self.vocoder = (NSFHiFiGAN if self.nsf else HiFiGAN).from_checkpoint(path, self.device)
+        if pitch_guard == "auto":
+            pitch_guard = None if self.nsf else DEFAULT_PITCH_GUARD
+        self.pitch_guard = pitch_guard
+
+    # -- front end -------------------------------------------------------------------
+    def _phrases(self, text: str):
+        return text_to_phrases(text, self.g2p)
+
+    def _rule_tracks(self, phrases, speed: float) -> tuple[np.ndarray, list[np.ndarray]]:
+        """Per-token durations (ms) and pitch contours (Hz) from the formant backend's
+        rules, laid out exactly like ``phrases_to_symbols``."""
+        utt = rule_prosody.plan(phrases, rate=speed, pitch=self.stats["f0_median_hz"])
+        f0 = utt.f0
+        starts = np.cumsum([0] + [s.frames for s in utt.segments])
+        dur_ms, contours = [], []
+
+        def add(seg_idx: list[int]):
+            frames = np.concatenate([f0[starts[i]:starts[i + 1]] for i in seg_idx]) if seg_idx else f0[:1]
+            dur_ms.append(sum(utt.segments[i].frames for i in seg_idx) * utt.frame_ms)
+            contours.append(frames)
+
+        add([0])  # BOS <- leading pause
+        for span, (words, punct) in zip(utt.phrases, phrases):
+            groups: list[list[int]] = []
+            for i in range(span.start, span.end):
+                if utt.segments[i].phone == "_asp":
+                    groups[-1].append(i)  # aspiration belongs to its stop
+                else:
+                    groups.append([i])
+            k = 0
+            for wi, (_, pron) in enumerate(words):
+                if wi > 0:
+                    add([])  # sp: the rules don't pause between words
+                    dur_ms[-1] = 0.0
+                for _ in pron:
+                    add(groups[k])
+                    k += 1
+            assert k == len(groups), "rule segments out of step with tokens"
+            pause = span.end  # the pause segment after the phrase
+            if span is utt.phrases[-1]:
+                add([])  # final punctuation: no time; EOS takes the pause
+                dur_ms[-1] = 0.0
+                add([pause])
+            else:
+                add([pause])  # the punctuation token carries the phrase pause
+        return np.array(dur_ms), contours
+
+    # -- planning and rendering -----------------------------------------------------
+    @torch.no_grad()
+    def plan(self, text: str, durations: str = "learned", pitch: str = "learned", speed: float = 1.0,
+             pitch_shift: float = 0.0, pitch_range: float = 1.0, cap_durations: bool = True) -> Plan:
+        """Build an editable plan.
+
+        durations / pitch: "learned" (neural predictors) or "rules" (SpeechPiano rules).
+        speed: speaking-rate multiplier. pitch_shift: semitones. pitch_range: scales
+        pitch movement around the speaker's average.
+        cap_durations: clamp learned phoneme lengths to the speaker's 95th percentile
+        (duration_caps.json). The predictor sometimes stretches a consonant next to a pause
+        to 2-4x its natural length, which the decoder fills with noisy hiss. Pauses and
+        punctuation are never capped.
+        """
+        phrases = self._phrases(text)
+        if not phrases:
+            return Plan([BOS, EOS], np.zeros(2, dtype=np.int64), np.zeros(0))
+        symbols = phrases_to_symbols(phrases)
+        self.acoustic.eval()
+        tokens = torch.tensor([[SYMBOL_ID[s] for s in symbols]], device=self.device)
+        x, mask = self.acoustic.encode(tokens, torch.tensor([len(symbols)], device=self.device))
+        pred_frames, pred_pitch = self.acoustic.predict_prosody(x, mask)
+        rules = self._rule_tracks(phrases, speed) if "rules" in (durations, pitch) else None
+        if rules is not None:
+            assert len(rules[0]) == len(symbols), (len(rules[0]), len(symbols))
+
+        if durations == "rules":
+            edges = np.round(np.cumsum(rules[0]) / FRAME_MS).astype(np.int64)
+            frames = np.diff(np.concatenate([[0], edges]))
+        elif durations == "learned":
+            frames = torch.round(pred_frames[0] / speed).long().cpu().numpy()
+            if cap_durations:
+                caps = np.array([round(DURATION_CAPS.get(s, 10**6) / speed) for s in symbols])
+                frames = np.minimum(frames, np.maximum(caps, 1))
+        else:
+            raise ValueError("durations must be 'learned' or 'rules'")
+        frames[0] = max(frames[0], 1)
+        total = int(frames.sum())
+
+        if pitch == "rules":
+            parts = [np.interp(np.linspace(0, 1, n), np.linspace(0, 1, len(c)), c)
+                     for n, c in zip(frames, rules[1]) if n > 0]
+            f0_hz = np.concatenate(parts)
+        elif pitch == "learned":
+            d = torch.from_numpy(frames)[None].to(self.device)
+            norm = smooth_frames(expand_token_values(pred_pitch, d, total))[0].cpu().numpy()
+            f0_hz = np.exp(norm * self.stats["lf0_std"] + self.stats["lf0_mean"])
+        else:
+            raise ValueError("pitch must be 'learned' or 'rules'")
+
+        # Shift/range in the log domain around the speaker's average pitch.
+        center = self.stats["lf0_mean"]
+        lf0 = (np.log(f0_hz) - center) * pitch_range + center + pitch_shift * math.log(2) / 12
+        return Plan(symbols, frames, np.exp(lf0))
+
+    @torch.no_grad()
+    def render(self, plan: Plan) -> np.ndarray:
+        if plan.frames.sum() == 0:
+            return np.zeros(0, dtype=np.float32)
+        assert len(plan.f0_hz) == plan.frames.sum(), "f0_hz must have one value per frame"
+        tokens = torch.tensor([[SYMBOL_ID[s] for s in plan.symbols]], device=self.device)
+        x, _ = self.acoustic.encode(tokens, torch.tensor([len(plan.symbols)], device=self.device))
+        durs = torch.from_numpy(np.asarray(plan.frames, dtype=np.int64))[None].to(self.device)
+        f0 = soft_limit_pitch(plan.f0_hz, *self.pitch_guard) if self.pitch_guard else plan.f0_hz
+        norm = (np.log(np.maximum(f0, 1.0)) - self.stats["lf0_mean"]) / self.stats["lf0_std"]
+        pitch = torch.from_numpy(norm.astype(np.float32))[None].to(self.device)
+        self.acoustic.eval()
+        _, mel, _ = self.acoustic.decode(x, durs, pitch)
+        if self.nsf:  # the vocoder builds harmonics from the same pitch the decoder saw
+            audio = self.vocoder(mel, torch.from_numpy(f0.astype(np.float32))[None].to(self.device))
+        else:
+            audio = self.vocoder(mel)
+        audio = audio[0].cpu().numpy()
+        return audio.astype(np.float32)
+
+    def synthesize(self, text: str, **kwargs) -> np.ndarray:
+        """Text -> float32 audio at 22.05 kHz. Keyword arguments as for ``plan``."""
+        return self.render(self.plan(text, **kwargs))
+
+    def save(self, text: str, path: str | Path, **kwargs) -> Path:
+        write_wav(path, self.synthesize(text, **kwargs), self.sample_rate)
+        return Path(path)
+
+    def say(self, text: str, **kwargs) -> None:
+        play(self.synthesize(text, **kwargs), self.sample_rate)

@@ -1,0 +1,21 @@
+# Datasets, pretrained models, checkpoints and extracted features (large; see README for sources)
+data/
+
+# Generated audio, note lists, videos and evaluation outputs (regenerable with tools/)
+samples/*
+!samples/piano/
+samples/piano/*
+!samples/piano/demo.notes
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
