@@ -47,10 +47,13 @@ class G2PTest(unittest.TestCase):
         self.assertEqual(format_pron(g2p("robot")), "R AA1 B AH0 T")
 
     def test_neural_g2p_when_available(self):
-        g2p = G2P()
+        g2p = G2P()  # built-in lexicon only (no CMUdict), so these words reach the model
         if g2p.neural is None:
             self.skipTest("G2P weights not trained")
-        self.assertEqual(format_pron(g2p("robot")), "R OW1 B AA2 T")  # CMUdict's pronunciation
+        cmudict = {"behind": "B IH0 HH AY1 N D", "heavy": "HH EH1 V IY0", "silent": "S AY1 L AH0 N T",
+                   "across": "AH0 K R AO1 S", "kitchen": "K IH1 CH AH0 N"}
+        hits = sum(format_pron(g2p(w)) == p for w, p in cmudict.items())
+        self.assertGreaterEqual(hits, 4, "neural G2P should match CMUdict on common words")
 
     def test_spelling_patterns(self):
         cases = {"dead": "D EH D", "leaving": "L IY V IH NG", "breath": "B R EH TH",
