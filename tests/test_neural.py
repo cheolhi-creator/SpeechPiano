@@ -67,6 +67,14 @@ class NeuralPartsTest(unittest.TestCase):
         plain.load_state_dict(folded)
         self.assertTrue(torch.allclose(conv(x), plain(x), atol=1e-5))
 
+    def test_join_stops(self):
+        from speechpiano.neural import join_stops
+        syms = ["OW1", "L", "D", "sp", "D", "AH1", "K", "sp", "S", "IH1", "T", "sp", "K"]
+        out = join_stops(syms, np.array([8, 3, 8, 7, 8, 3, 9, 6, 5, 4, 8, 5, 6]))
+        self.assertEqual(list(out[2:5]), [3, 3, 8])  # "old duck": first d and pause shortened
+        self.assertEqual(list(out[6:8]), [9, 6])     # K sp S: not a stop pair
+        self.assertEqual(list(out[10:13]), [8, 5, 6])  # T sp K: different places
+
     def test_pitch_guard(self):
         from speechpiano.neural import soft_limit_pitch
         f0 = np.array([100.0, 140.0, 200.0, 320.0, 400.0, 800.0])

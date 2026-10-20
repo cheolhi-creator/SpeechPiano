@@ -54,7 +54,9 @@ NeuralTTS(vocoder="hifigan")                        # the original vocoder; pitc
 NeuralTTS(checkpoint="base")                        # the acoustic model before pitch fine-tuning
 tts.plan("Hi.", cap_durations=False)                # learned lengths are capped at the speaker's
                                                     # 95th percentile by default (stops stretched next to
-                                                    # pauses came out as hiss); this turns the cap off
+                                                    # pauses came out as hiss), and same-place stops
+                                                    # across words ("old duck") share one closure;
+                                                    # this turns both off
 NeuralTTS(pitch_ceiling=None)                       # the planned contour is softly capped at 270 Hz
                                                     # by default (vowels near the top of her range picked
                                                     # up hiss); pitch_shift / pitch_range still apply on top

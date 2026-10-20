@@ -29,7 +29,7 @@ from .. import prosody as rule_prosody
 from ..wav import play, write_wav
 from .audio import FRAME_MS, SAMPLE_RATE
 from .model import AcousticConfig, AcousticModel, expand_token_values, smooth_frames
-from .symbols import BOS, EOS, SYMBOL_ID, make_g2p, phrases_to_symbols, text_to_phrases
+from .symbols import BOS, EOS, SP, SYMBOL_ID, make_g2p, phrases_to_symbols, text_to_phrases
 from .nsf_vocoder import NSFHiFiGAN, is_nsf_checkpoint
 from .vocoder import HiFiGAN
 
@@ -72,6 +72,22 @@ DEFAULT_PITCH_GUARD = (140.0, 320.0)
 # speaker's range (the "o" of "The old river" at ~320 Hz, her 95th percentile), and the
 # BERT pitch stretch reaches there; 270 Hz keeps ~85% of the movement and clears it.
 DEFAULT_PITCH_CEILING = 270.0
+
+# Stop pairs a speaker joins across a word boundary with one closure ("old duck",
+# "big girl", "that time"). Given "D sp D", the model releases the first stop and fills
+# the pause with ~150 ms of noise; plan() shortens the first stop and the pause instead.
+_HOMORGANIC = {frozenset(p) for p in [("P", "B"), ("T", "D"), ("K", "G")]} | {frozenset([s]) for s in "P B T D K G".split()}
+JOINED_STOP_FRAMES = 3
+
+
+def join_stops(symbols: list[str], frames: np.ndarray, n: int = JOINED_STOP_FRAMES) -> np.ndarray:
+    """Shorten stop + sp in "stop sp stop" when both stops share a place of articulation."""
+    frames = frames.copy()
+    for i in range(len(symbols) - 2):
+        if symbols[i + 1] == SP and frozenset([symbols[i], symbols[i + 2]]) in _HOMORGANIC:
+            frames[i] = min(frames[i], n)
+            frames[i + 1] = min(frames[i + 1], n)
+    return frames
 
 
 def soft_limit_pitch(f0_hz: np.ndarray, lo: float, hi: float, headroom_semitones: float = 2.0) -> np.ndarray:
@@ -211,7 +227,8 @@ class NeuralTTS:
         cap_durations: clamp learned phoneme lengths to the speaker's 95th percentile
         (duration_caps.json). The predictor sometimes stretches a consonant next to a pause
         to 2-4x its natural length, which the decoder fills with noisy hiss. Pauses and
-        punctuation are never capped.
+        punctuation are never capped. It also joins same-place stops across a word
+        boundary ("old duck"): the first stop and the pause get at most 3 frames each.
         """
         phrases = self._phrases(text)
         if not phrases:
@@ -241,6 +258,7 @@ class NeuralTTS:
             if cap_durations:
                 caps = np.array([round(DURATION_CAPS.get(s, 10**6) / speed) for s in symbols])
                 frames = np.minimum(frames, np.maximum(caps, 1))
+                frames = join_stops(symbols, frames)
         else:
             raise ValueError("durations must be 'learned' or 'rules'")
         frames[0] = max(frames[0], 1)
