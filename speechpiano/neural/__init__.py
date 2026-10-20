@@ -38,8 +38,15 @@ ROOT = Path(__file__).resolve().parents[2]
 # (tools/neural/make_shifted.py). At +12 semitones it cuts phoneme errors from 8-10% to
 # 5-8%, with no measurable loss at normal pitch. It's the default when present.
 ACOUSTIC_MODELS = {"base": ROOT / "data" / "checkpoints" / "acoustic_latest.pt",
-                   "pitchft": ROOT / "data" / "checkpoints" / "acoustic_pitchft_latest.pt"}
-DEFAULT_ACOUSTIC = "pitchft" if ACOUSTIC_MODELS["pitchft"].exists() else "base"
+                   "pitchft": ROOT / "data" / "checkpoints" / "acoustic_pitchft_latest.pt",
+                   # pitchft with duration/pitch predictors that also read DistilBERT word
+                   # features (tools/neural/train_prosody_bert.py); needs data/bert/
+                   "bert": ROOT / "data" / "checkpoints" / "acoustic_bert_latest.pt"}
+_BERT_FILES = ROOT / "data" / "bert" / "distilbert-base-uncased" / "model.safetensors"
+# Default: "bert" (pitchft + BERT-informed intonation, stretched x1.8) when it and DistilBERT
+# are present, otherwise "pitchft", otherwise "base".
+DEFAULT_ACOUSTIC = ("bert" if ACOUSTIC_MODELS["bert"].exists() and _BERT_FILES.exists()
+                    else "pitchft" if ACOUSTIC_MODELS["pitchft"].exists() else "base")
 DEFAULT_VOCODER = ROOT / "data" / "hifigan" / "generator.ckpt"
 DEFAULT_NSF_VOCODER = ROOT / "data" / "checkpoints" / "nsf_hifigan.pt"
 VOCODERS = {"hifigan": DEFAULT_VOCODER, "nsf": DEFAULT_NSF_VOCODER,
@@ -59,6 +66,12 @@ DURATION_CAPS: dict[str, int] = json.loads(
 # The pretrained vocoder learned pitch from LJSpeech (5th-95th percentile 144-320 Hz);
 # well above that it can't build clean harmonics and the voice turns hissy.
 DEFAULT_PITCH_GUARD = (140.0, 320.0)
+
+# Ceiling for the planned contour (learned or rules), applied before pitch_shift /
+# pitch_range. The acoustic model smears frication into vowels sung near the top of the
+# speaker's range (the "o" of "The old river" at ~320 Hz, her 95th percentile), and the
+# BERT pitch stretch reaches there; 270 Hz keeps ~85% of the movement and clears it.
+DEFAULT_PITCH_CEILING = 270.0
 
 
 def soft_limit_pitch(f0_hz: np.ndarray, lo: float, hi: float, headroom_semitones: float = 2.0) -> np.ndarray:
@@ -104,13 +117,17 @@ class NeuralTTS:
     def __init__(self, checkpoint: str | Path = DEFAULT_ACOUSTIC, vocoder: str | Path = DEFAULT_VOCODER_NAME,
                  cmudict: str | Path | None = DEFAULT_CMUDICT, device: str | torch.device | None = None,
                  acoustic: AcousticModel | None = None, stats: dict | None = None,
-                 pitch_guard: tuple[float, float] | None | str = "auto"):
+                 pitch_guard: tuple[float, float] | None | str = "auto",
+                 pitch_ceiling: float | None = DEFAULT_PITCH_CEILING):
         """checkpoint: "pitchft" (default when present), "base", or a checkpoint path.
         vocoder: "nsf_env" (default when present: NSF on the mel's envelope only), "nsf",
         "hifigan", or a checkpoint path.
         pitch_guard: (low, high) Hz range the vocoder handles cleanly; pitch outside it
         is softly compressed at render time. None disables it; "auto" uses
-        DEFAULT_PITCH_GUARD for HiFi-GAN and nothing for the NSF vocoder."""
+        DEFAULT_PITCH_GUARD for HiFi-GAN and nothing for the NSF vocoder.
+        pitch_ceiling: Hz above which plan() softly compresses the planned contour (up to
+        2 semitones of overshoot), before pitch_shift / pitch_range, so deliberate shifts
+        are kept. None disables it."""
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.g2p = make_g2p(cmudict if cmudict and Path(cmudict).exists() else None)
         if acoustic is None:
@@ -119,6 +136,8 @@ class NeuralTTS:
             acoustic = AcousticModel(AcousticConfig(**ck["config"]))
             acoustic.load_state_dict(ck["model"])
             stats = ck["stats"]
+            # Learned-pitch range correction stored with the model (see plan()); 1.0 = none.
+            self.learned_pitch_scale = float(ck.get("pitch_scale", 1.0))
         if stats is None:
             raise ValueError("stats are required when passing an acoustic model directly")
         self.acoustic = acoustic.to(self.device)
@@ -132,6 +151,10 @@ class NeuralTTS:
         if pitch_guard == "auto":
             pitch_guard = None if self.nsf else DEFAULT_PITCH_GUARD
         self.pitch_guard = pitch_guard
+        self.pitch_ceiling = pitch_ceiling
+        self._bert = None  # DistilBERT, loaded on first use by a model trained with word features
+        if not hasattr(self, "learned_pitch_scale"):
+            self.learned_pitch_scale = 1.0
 
     # -- front end -------------------------------------------------------------------
     def _phrases(self, text: str):
@@ -197,7 +220,15 @@ class NeuralTTS:
         self.acoustic.eval()
         tokens = torch.tensor([[SYMBOL_ID[s] for s in symbols]], device=self.device)
         x, mask = self.acoustic.encode(tokens, torch.tensor([len(symbols)], device=self.device))
-        pred_frames, pred_pitch = self.acoustic.predict_prosody(x, mask)
+        bert = None
+        if getattr(self.acoustic.config, "bert_dim", 0):
+            if self._bert is None:
+                from .bert_features import BertEmbedder
+                self._bert = BertEmbedder(device=self.device)
+            words = [w for ws, _ in phrases for w, _ in ws]
+            feats = self._bert.token_features(symbols, words)
+            bert = torch.from_numpy(feats)[None].to(self.device)
+        pred_frames, pred_pitch = self.acoustic.predict_prosody(x, mask, bert, tokens)
         rules = self._rule_tracks(phrases, speed) if "rules" in (durations, pitch) else None
         if rules is not None:
             assert len(rules[0]) == len(symbols), (len(rules[0]), len(symbols))
@@ -220,12 +251,19 @@ class NeuralTTS:
                      for n, c in zip(frames, rules[1]) if n > 0]
             f0_hz = np.concatenate(parts)
         elif pitch == "learned":
+            if self.learned_pitch_scale != 1.0:
+                # Regression-trained predictors compress pitch movement toward the mean;
+                # stretch it back around the sentence's average.
+                center = pred_pitch.mean(dim=1, keepdim=True)
+                pred_pitch = center + (pred_pitch - center) * self.learned_pitch_scale
             d = torch.from_numpy(frames)[None].to(self.device)
             norm = smooth_frames(expand_token_values(pred_pitch, d, total))[0].cpu().numpy()
             f0_hz = np.exp(norm * self.stats["lf0_std"] + self.stats["lf0_mean"])
         else:
             raise ValueError("pitch must be 'learned' or 'rules'")
 
+        if self.pitch_ceiling:
+            f0_hz = soft_limit_pitch(f0_hz, 1.0, self.pitch_ceiling)
         # Shift/range in the log domain around the speaker's average pitch.
         center = self.stats["lf0_mean"]
         lf0 = (np.log(f0_hz) - center) * pitch_range + center + pitch_shift * math.log(2) / 12

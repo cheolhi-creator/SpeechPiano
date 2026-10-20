@@ -28,6 +28,11 @@ class AcousticConfig:
     dropout: float = 0.2
     var_kernel: int = 3
     postnet_ch: int = 512
+    bert_dim: int = 0  # >0: contextual word features (e.g. DistilBERT, 768) feed the predictors
+    # "encoder": the pitch predictor reads the encoder output (+ word features if bert_dim).
+    # "bert": it reads word features plus its own phoneme embedding only. The trained
+    # encoder partly memorizes training-sentence intonation, which crowds out BERT.
+    pitch_from: str = "encoder"
 
 
 def sinusoid_encoding(length: int, d: int, device) -> torch.Tensor:
@@ -133,6 +138,14 @@ class AcousticModel(nn.Module):
         self.duration_predictor = VariancePredictor(c)
         self.pitch_predictor = VariancePredictor(c)
         self.pitch_embed = nn.Conv1d(1, c.d_model, 9, padding=4)
+        if c.bert_dim:
+            # Zero-initialized, so adding it to a trained model starts from its exact behaviour.
+            self.bert_proj = nn.Linear(c.bert_dim, c.d_model)
+            nn.init.zeros_(self.bert_proj.weight)
+            nn.init.zeros_(self.bert_proj.bias)
+        if c.pitch_from == "bert":
+            self.pitch_token_embed = nn.Embedding(c.n_symbols, c.d_model, padding_idx=0)
+            self.pitch_bert_proj = nn.Linear(c.bert_dim, c.d_model)
         self.decoder = nn.ModuleList(FFTBlock(c) for _ in range(c.dec_layers))
         self.mel_out = nn.Linear(c.d_model, c.n_mels)
         self.postnet = PostNet(c)
@@ -161,16 +174,28 @@ class AcousticModel(nn.Module):
         mel_post = mel + self.postnet(mel)
         return mel, mel_post, frame_lens
 
-    def forward(self, tokens, text_lens, durations, pitch_frames, max_frames=None):
+    def predictor_input(self, x, bert=None):
+        """Encoder output, plus projected word features when the model uses them."""
+        if bert is not None and self.config.bert_dim:
+            x = x + self.bert_proj(bert)
+        return x
+
+    def forward(self, tokens, text_lens, durations, pitch_frames, max_frames=None, bert=None):
         """Teacher-forced pass for training. Returns predictions for all losses."""
         x, mask = self.encode(tokens, text_lens)
-        log_dur_pred = self.duration_predictor(x, mask)
-        pitch_pred = self.pitch_predictor(x, mask)
+        h = self.predictor_input(x, bert)
+        log_dur_pred = self.duration_predictor(h, mask)
+        pitch_pred = self.pitch_predictor(h, mask)
         mel, mel_post, frame_lens = self.decode(x, durations, pitch_frames, max_frames)
         return mel, mel_post, log_dur_pred, pitch_pred, frame_lens
 
     @torch.no_grad()
-    def predict_prosody(self, x, mask):
+    def pitch_input(self, x, bert=None, tokens=None):
+        if self.config.pitch_from == "bert":
+            return self.pitch_token_embed(tokens) + self.pitch_bert_proj(bert)
+        return self.predictor_input(x, bert)
+
+    def predict_prosody(self, x, mask, bert=None, tokens=None):
         """Learned prosody for encoded tokens: (frames per token, normalized pitch per token)."""
-        frames = torch.exp(self.duration_predictor(x, mask)) - 1
-        return frames.clamp(min=0), self.pitch_predictor(x, mask)
+        frames = torch.exp(self.duration_predictor(self.predictor_input(x, bert), mask)) - 1
+        return frames.clamp(min=0), self.pitch_predictor(self.pitch_input(x, bert, tokens), mask)

@@ -55,6 +55,9 @@ NeuralTTS(checkpoint="base")                        # the acoustic model before 
 tts.plan("Hi.", cap_durations=False)                # learned lengths are capped at the speaker's
                                                     # 95th percentile by default (stops stretched next to
                                                     # pauses came out as hiss); this turns the cap off
+NeuralTTS(pitch_ceiling=None)                       # the planned contour is softly capped at 270 Hz
+                                                    # by default (vowels near the top of her range picked
+                                                    # up hiss); pitch_shift / pitch_range still apply on top
 tts.save("Hello world.", "rules.wav", durations="rules", pitch="rules")  # SpeechPiano's rules
 tts.save("Hello world.", "high.wav", pitch_shift=4, pitch_range=1.5, speed=0.9)
 
@@ -232,6 +235,11 @@ weaker: it garbles even real recordings.)
   prosody targets that speaker's pitch range automatically.
 - The pretrained HiFi-GAN turns hissy at pitches far above the speaker's range
   (400+ Hz), because it learned pitch only from examples. `NeuralTTS` softly compresses
-  pitch into 140–320 Hz by default (`pitch_guard=None` turns that off). A source-filter
-  (NSF) vocoder that takes pitch explicitly would remove the limit; it isn't built yet.
+  pitch into 140–320 Hz when it is used (`pitch_guard=None` turns that off). The default
+  NSF vocoder takes pitch explicitly and has no such limit.
+- The acoustic model itself smears frication into vowels near the top of the speaker's
+  range (~320 Hz, her 95th percentile), heard as haze on the "o" of "The old river". The
+  planned contour is softly capped at 270 Hz (`pitch_ceiling`), which clears it and keeps
+  about 85% of the pitch movement. Fine-tuning the vocoder on the acoustic model's own
+  spectrograms did not help.
 - Letter-to-sound rules are approximate. Load CMUdict for much better pronunciation.

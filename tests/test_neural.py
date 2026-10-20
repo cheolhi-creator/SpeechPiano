@@ -256,6 +256,18 @@ class NSFVocoderTest(unittest.TestCase):
         audio = tts.render(plan)
         self.assertEqual(len(audio), plan.frames.sum() * 256)
         self.assertTrue(np.isfinite(audio).all())
+        # The planned contour is capped near DEFAULT_PITCH_CEILING; an explicit shift is kept.
+        from speechpiano.neural import DEFAULT_PITCH_CEILING
+        high = {**stats, "lf0_mean": float(np.log(400.0))}  # a voice whose contour sits ~400 Hz
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nsf.pt"
+            torch.save(NSFHiFiGAN().export_state(), path)
+            tts = NeuralTTS(acoustic=acoustic, stats=high, vocoder=path, device="cpu", cmudict=None)
+            free = NeuralTTS(acoustic=acoustic, stats=high, vocoder=path, device="cpu", cmudict=None,
+                             pitch_ceiling=None)
+        self.assertLess(tts.plan("Hi.").f0_hz.max(), DEFAULT_PITCH_CEILING * 2 ** (2 / 12) + 1e-6)
+        self.assertGreater(free.plan("Hi.").f0_hz.max(), 350.0)
+        self.assertGreater(tts.plan("Hi.", pitch_shift=12).f0_hz.max(), 1.9 * DEFAULT_PITCH_CEILING)
         if DEFAULT_VOCODER.exists():  # HiFi-GAN, asked for by name, keeps its pitch guard
             tts = NeuralTTS(acoustic=acoustic, stats=stats, vocoder="hifigan", device="cpu", cmudict=None)
             self.assertFalse(tts.nsf)

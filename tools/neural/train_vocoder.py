@@ -10,6 +10,11 @@ layers get a lower learning rate than the new source layers, and the fresh
 discriminators train alone for the first steps. Most crops get gap-filled continuous F0 (what NeuralTTS
 renders from), the rest keep zeros for unvoiced frames.
 
+With --gta DIR (tools/neural/make_gta.py output), a share of crops (--gta-prob) uses the
+acoustic model's own teacher-forced mel instead of the one computed from the audio, paired
+with the real audio, so the vocoder learns to turn the acoustic model's blur back into
+clean speech (HiFi-GAN's fine-tuning step). GTA crops are never pitch-shifted.
+
 Refuses to use the GPU while the acoustic model's training process
 (data/checkpoints/acoustic.pid) is alive; pass --device cpu for smoke runs.
 """
@@ -76,9 +81,11 @@ def extra_pairs(folder: Path) -> list[tuple[Path, Path]]:
 
 
 class Segments(Dataset):
-    def __init__(self, ids, shift_prob=0.5, shift_range=(-6.0, 12.0), uv_prob=0.3, extra=(), extra_prob=0.0):
+    def __init__(self, ids, shift_prob=0.5, shift_range=(-6.0, 12.0), uv_prob=0.3, extra=(), extra_prob=0.0,
+                 gta=None, gta_prob=0.0):
         self.ids, self.shift_prob, self.shift_range, self.uv_prob = ids, shift_prob, shift_range, uv_prob
         self.extra, self.extra_prob = list(extra), extra_prob if extra else 0.0
+        self.gta, self.gta_prob = (Path(gta) if gta else None), (gta_prob if gta else 0.0)
         self._rng, self._pid = None, None
 
     def __len__(self):
@@ -92,7 +99,13 @@ class Segments(Dataset):
 
     def __getitem__(self, i):
         rng = self.rng()
-        if rng.random() < self.extra_prob:  # an already-shifted clip: no further resampling
+        gta_mel = None
+        if rng.random() < self.gta_prob:  # the acoustic model's mel for this clip, real audio as target
+            utt = self.ids[i]
+            audio = read_wav(WAVS / f"{utt}.wav")
+            f0 = np.load(FEATURES / f"{utt}.npz")["f0"].astype(np.float32)
+            gta_mel = np.load(self.gta / f"{utt}.npy").astype(np.float32)
+        elif rng.random() < self.extra_prob:  # an already-shifted clip: no further resampling
             wav, npz = self.extra[int(rng.integers(len(self.extra)))]
             audio, f0 = read_wav(wav), np.load(npz)["f0"].astype(np.float32)
         else:
@@ -111,7 +124,13 @@ class Segments(Dataset):
         f0_seg = np.zeros(T, dtype=np.float32)
         part = f0[s: s + T]
         f0_seg[: len(part)] = part
-        return torch.from_numpy(chunk.copy()), torch.from_numpy(f0_seg)
+        mel_seg = np.zeros((80, T), dtype=np.float32)
+        if gta_mel is not None:
+            m = gta_mel[:, s: s + T]
+            mel_seg[:, : m.shape[1]] = m
+            mel_seg[:, m.shape[1]:] = np.log(1e-5)
+        return (torch.from_numpy(chunk.copy()), torch.from_numpy(f0_seg), torch.from_numpy(mel_seg),
+                torch.tensor(gta_mel is not None))
 
 
 def gpu_busy() -> int | None:
@@ -165,6 +184,8 @@ def main():
     ap.add_argument("--extra", default=None,
                     help="extra training set folder (<stem>.npz + wavs/<stem>.wav), e.g. data/features_shifted")
     ap.add_argument("--extra-prob", type=float, default=0.2, help="share of training crops drawn from --extra")
+    ap.add_argument("--gta", default=None, help="folder of teacher-forced acoustic-model mels (make_gta.py)")
+    ap.add_argument("--gta-prob", type=float, default=0.7, help="share of crops that use the GTA mel")
     ap.add_argument("--init", default=None,
                     help="training checkpoint (e.g. data/checkpoints/nsf_latest.pt) whose generator and "
                          "discriminator weights start a new run; optimizer state is not taken")
@@ -239,6 +260,22 @@ def main():
         gen.train()
         return float(np.mean(errs))
 
+    def validate_gta():
+        """Vocode the acoustic model's mels of held-out clips; compare with the real audio."""
+        gen.eval()
+        errs = []
+        with torch.no_grad():
+            for utt in val:
+                audio = read_wav(WAVS / f"{utt}.wav")
+                mel = torch.from_numpy(np.load(Path(args.gta) / f"{utt}.npy").astype(np.float32)).to(dev)[None]
+                f0 = torch.from_numpy(fill_f0(np.load(FEATURES / f"{utt}.npz")["f0"])[: mel.shape[-1]]).to(dev)[None]
+                f0 = torch.nn.functional.pad(f0, (0, mel.shape[-1] - f0.shape[-1]), mode="replicate")
+                y_hat = gen(mel, f0)[0].cpu().numpy()
+                n = min(len(y_hat), len(audio))
+                errs.append(mel_l1_loss(torch.from_numpy(y_hat[:n]), torch.from_numpy(audio[:n])).item())
+        gen.train()
+        return float(np.mean(errs))
+
     def render_samples():
         gen.eval()
         audio = read_wav(WAVS / f"{SAMPLE_ID}.wav")
@@ -253,17 +290,22 @@ def main():
         if not extra:
             raise SystemExit(f"no <stem>.wav/<stem>.npz pairs in {args.extra}")
         print(f"extra: {len(extra)} clips from {args.extra}, {args.extra_prob:.0%} of crops", flush=True)
-    loader = DataLoader(Segments(train, extra=extra, extra_prob=args.extra_prob), batch_size=args.batch_size, shuffle=True, drop_last=True,
+    if args.gta:
+        print(f"GTA mels from {args.gta}, {args.gta_prob:.0%} of crops", flush=True)
+    loader = DataLoader(Segments(train, extra=extra, extra_prob=args.extra_prob, gta=args.gta, gta_prob=args.gta_prob),
+                        batch_size=args.batch_size, shuffle=True, drop_last=True,
                         num_workers=args.workers, persistent_workers=args.workers > 0,
                         pin_memory=dev.type == "cuda")
     log = open(ck_dir / f"{args.name}_log.txt", "a", encoding="utf-8")
     T, M = SEGMENT_FRAMES, MARGIN
     t0, t_last, running = time.time(), time.time(), []
     while step < args.steps:
-        for chunk, f0 in loader:
+        for chunk, f0, gta_mel, is_gta in loader:
             chunk, f0 = chunk.to(dev, non_blocking=True), f0.to(dev, non_blocking=True)
             with torch.no_grad():
                 mel = mel_spectrogram(chunk)[:, :, M: M + T]
+                if is_gta.any():
+                    mel = torch.where(is_gta.to(dev)[:, None, None], gta_mel.to(dev), mel)
             y = chunk[:, M * HOP: (M + T) * HOP][:, None]
             y_hat = gen(mel, f0, padding=0)[:, None]
 
@@ -310,6 +352,8 @@ def main():
                 running, t_last = [], now
             if step % args.save_every == 0 or step >= args.steps:
                 msg = f"VAL step {step} mel {validate():.4f}"
+                if args.gta:
+                    msg += f" gta_mel {validate_gta():.4f}"
                 print(msg, flush=True)
                 log.write(msg + "\n")
                 log.flush()
