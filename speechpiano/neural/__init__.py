@@ -159,6 +159,9 @@ class NeuralTTS:
             stats = ck["stats"]
             # Learned-pitch range correction stored with the model (see plan()); 1.0 = none.
             self.learned_pitch_scale = float(ck.get("pitch_scale", 1.0))
+            # Speaking-rate correction stored the same way: learned lengths are multiplied by
+            # it, so the planned speech matches the speaker's real tempo on held-out clips.
+            self.learned_duration_scale = float(ck.get("duration_scale", 1.0))
         if stats is None:
             raise ValueError("stats are required when passing an acoustic model directly")
         self.acoustic = acoustic.to(self.device)
@@ -191,6 +194,8 @@ class NeuralTTS:
         self._bert = None  # DistilBERT, loaded on first use by a model trained with word features
         if not hasattr(self, "learned_pitch_scale"):
             self.learned_pitch_scale = 1.0
+        if not hasattr(self, "learned_duration_scale"):
+            self.learned_duration_scale = 1.0
 
     # -- front end -------------------------------------------------------------------
     def _phrases(self, text: str):
@@ -285,7 +290,7 @@ class NeuralTTS:
             edges = np.round(np.cumsum(rules[0]) / FRAME_MS).astype(np.int64)
             frames = np.diff(np.concatenate([[0], edges]))
         elif durations == "learned":
-            frames = torch.round(pred_frames[0] / speed).long().cpu().numpy()
+            frames = torch.round(pred_frames[0] * self.learned_duration_scale / speed).long().cpu().numpy()
             if cap_durations:
                 caps = np.array([round(self.duration_caps.get(s, 10**6) / speed) for s in symbols])
                 frames = np.minimum(frames, np.maximum(caps, 1))
