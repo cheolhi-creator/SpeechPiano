@@ -41,12 +41,17 @@ ACOUSTIC_MODELS = {"base": ROOT / "data" / "checkpoints" / "acoustic_latest.pt",
                    "pitchft": ROOT / "data" / "checkpoints" / "acoustic_pitchft_latest.pt",
                    # pitchft with duration/pitch predictors that also read DistilBERT word
                    # features (tools/neural/train_prosody_bert.py); needs data/bert/
-                   "bert": ROOT / "data" / "checkpoints" / "acoustic_bert_latest.pt"}
+                   "bert": ROOT / "data" / "checkpoints" / "acoustic_bert_latest.pt",
+                   # "bert" plus a fresh duration predictor fed by word features and its own
+                   # phoneme embedding (train_prosody_bert.py --dur-from bert): held-out
+                   # duration correlation 0.645 vs 0.602, mostly at pauses and phrase ends
+                   "bertdur": ROOT / "data" / "checkpoints" / "acoustic_bertdur_latest.pt"}
 _BERT_FILES = ROOT / "data" / "bert" / "distilbert-base-uncased" / "model.safetensors"
-# Default: "bert" (pitchft + BERT-informed intonation, stretched x1.8) when it and DistilBERT
-# are present, otherwise "pitchft", otherwise "base".
-DEFAULT_ACOUSTIC = ("bert" if ACOUSTIC_MODELS["bert"].exists() and _BERT_FILES.exists()
-                    else "pitchft" if ACOUSTIC_MODELS["pitchft"].exists() else "base")
+# Default: "bertdur" (BERT-informed timing and intonation, pitch stretched x1.8) when it and
+# DistilBERT are present, then "bert", then "pitchft", then "base".
+DEFAULT_ACOUSTIC = next((name for name in ("bertdur", "bert", "pitchft")
+                         if ACOUSTIC_MODELS[name].exists() and (name == "pitchft" or _BERT_FILES.exists())),
+                        "base")
 DEFAULT_VOCODER = ROOT / "data" / "hifigan" / "generator.ckpt"
 DEFAULT_NSF_VOCODER = ROOT / "data" / "checkpoints" / "nsf_hifigan.pt"
 VOCODERS = {"hifigan": DEFAULT_VOCODER, "nsf": DEFAULT_NSF_VOCODER,
@@ -135,7 +140,8 @@ class NeuralTTS:
                  acoustic: AcousticModel | None = None, stats: dict | None = None,
                  pitch_guard: tuple[float, float] | None | str = "auto",
                  pitch_ceiling: float | None = DEFAULT_PITCH_CEILING):
-        """checkpoint: "pitchft" (default when present), "base", or a checkpoint path.
+        """checkpoint: "bertdur" (default when present), "bert", "pitchft", "base", or a
+        checkpoint path.
         vocoder: "nsf_env" (default when present: NSF on the mel's envelope only), "nsf",
         "hifigan", or a checkpoint path.
         pitch_guard: (low, high) Hz range the vocoder handles cleanly; pitch outside it

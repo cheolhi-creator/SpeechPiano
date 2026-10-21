@@ -7,6 +7,7 @@ reproduces the starting model exactly (the baseline row).
 python tools/neural/bert_preprocess.py            # once: data/features_bert/
 python tools/neural/train_prosody_bert.py         # -> data/checkpoints/acoustic_bert_latest.pt
 python tools/neural/train_prosody_bert.py --no-bert --out acoustic_nobert_control   # control run
+python tools/neural/train_prosody_bert.py --init data/checkpoints/acoustic_bert_latest.pt --dur-from bert --out acoustic_bertdur --steps 20000
 
 Validation metrics on the 64 held-out clips: per-utterance correlation of predicted
 vs real token pitch and token durations, and the predicted/real pitch range ratio.
@@ -62,7 +63,7 @@ def losses(model, b):
     with torch.no_grad():
         x, mask = model.encode(tok, lens)
     keep = ~lengths_to_mask(lens, tok.shape[1])
-    log_dur = model.duration_predictor(model.predictor_input(x, bert), mask)
+    log_dur = model.duration_predictor(model.duration_input(x, bert, tok), mask)
     pitch = model.pitch_predictor(model.pitch_input(x, bert, tok), mask)
     return (F.mse_loss(log_dur[keep], torch.log(dur + 1)[keep]), F.mse_loss(pitch[keep], pit[keep]),
             log_dur, pitch, keep)
@@ -104,20 +105,31 @@ def main():
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--no-bert", action="store_true", help="control: same training, BERT features zeroed")
-    ap.add_argument("--pitch-from", choices=["encoder", "bert"], default="encoder",
-                    help="bert: a fresh pitch predictor fed by word features + its own phoneme embedding")
+    ap.add_argument("--pitch-from", choices=["encoder", "bert"], default=None,
+                    help="bert: a fresh pitch predictor fed by word features + its own phoneme embedding "
+                         "(default: keep the starting model's)")
+    ap.add_argument("--dur-from", choices=["encoder", "bert"], default=None,
+                    help="bert: train only a fresh duration predictor fed by word features + its own "
+                         "phoneme embedding; pitch stays as in the starting model")
     args = ap.parse_args()
     use_bert = not args.no_bert
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     ck = torch.load(args.init, map_location="cpu", weights_only=False)
     stats = ck["stats"]
-    config = AcousticConfig(**{**ck["config"], "bert_dim": BERT_DIM, "pitch_from": args.pitch_from})
+    pitch_from = args.pitch_from or ck["config"].get("pitch_from", "encoder")
+    dur_from = args.dur_from or ck["config"].get("dur_from", "encoder")
+    config = AcousticConfig(**{**ck["config"], "bert_dim": BERT_DIM, "pitch_from": pitch_from, "dur_from": dur_from})
     model = AcousticModel(config)
     missing, unexpected = model.load_state_dict(ck["model"], strict=False)
-    new = ("bert_proj", "pitch_token_embed", "pitch_bert_proj")
+    new = ("bert_proj", "pitch_token_embed", "pitch_bert_proj", "dur_token_embed", "dur_bert_proj")
     assert not unexpected and all(k.startswith(new) for k in missing), (missing, unexpected)
-    if args.pitch_from == "bert":  # fresh pitch predictor: don't inherit the encoder-fed one
+    if args.dur_from == "bert":  # fresh duration predictor; everything else frozen
+        # (dur_token_embed / dur_bert_proj are new; the encoder-fed predictor is replaced
+        # after the step-0 baseline below, so that row shows the starting model.)
+        fresh_dur = AcousticModel(config).duration_predictor.state_dict()
+        trainable_prefixes = ("dur_token_embed", "dur_bert_proj", "duration_predictor")
+    elif args.pitch_from == "bert":  # fresh pitch predictor: don't inherit the encoder-fed one
         fresh = AcousticModel(config).pitch_predictor
         model.pitch_predictor.load_state_dict(fresh.state_dict())
         trainable_prefixes = ("pitch_token_embed", "pitch_bert_proj", "pitch_predictor")  # durations unchanged
@@ -136,8 +148,13 @@ def main():
     attach_bert(utts, words)
     train, val = split(utts)
     model.eval()  # dropout off for frozen parts; predictors are switched to train below
+    if args.dur_from == "bert":
+        config.dur_from = "encoder"  # baseline through the starting model's encoder-fed predictor
     base = validate(model, val, dev, use_bert)
     print(f"step 0 (= starting model)  {fmt(base)}", flush=True)
+    if args.dur_from == "bert":
+        config.dur_from = "bert"
+        model.duration_predictor.load_state_dict(fresh_dur)
 
     opt = torch.optim.Adam(trainable, lr=args.lr)
     best, step, t0 = None, 0, time.time()
@@ -165,7 +182,8 @@ def main():
                     best = (score, step, m)
                     torch.save({"model": model.state_dict(), "config": config.__dict__, "stats": stats,
                                 "step": step, "init": str(args.init), "bert_features": use_bert,
-                                "val": m, "val_baseline": base}, CHECKPOINTS / f"{args.out}_latest.pt")
+                                "val": m, "val_baseline": base, "pitch_scale": ck.get("pitch_scale", 1.0)},
+                               CHECKPOINTS / f"{args.out}_latest.pt")
             if step >= args.steps:
                 break
     print(f"best: step {best[1]}  {fmt(best[2])}")

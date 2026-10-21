@@ -33,6 +33,7 @@ class AcousticConfig:
     # "bert": it reads word features plus its own phoneme embedding only. The trained
     # encoder partly memorizes training-sentence intonation, which crowds out BERT.
     pitch_from: str = "encoder"
+    dur_from: str = "encoder"  # same choice for the duration predictor
 
 
 def sinusoid_encoding(length: int, d: int, device) -> torch.Tensor:
@@ -146,6 +147,9 @@ class AcousticModel(nn.Module):
         if c.pitch_from == "bert":
             self.pitch_token_embed = nn.Embedding(c.n_symbols, c.d_model, padding_idx=0)
             self.pitch_bert_proj = nn.Linear(c.bert_dim, c.d_model)
+        if getattr(c, "dur_from", "encoder") == "bert":
+            self.dur_token_embed = nn.Embedding(c.n_symbols, c.d_model, padding_idx=0)
+            self.dur_bert_proj = nn.Linear(c.bert_dim, c.d_model)
         self.decoder = nn.ModuleList(FFTBlock(c) for _ in range(c.dec_layers))
         self.mel_out = nn.Linear(c.d_model, c.n_mels)
         self.postnet = PostNet(c)
@@ -183,19 +187,22 @@ class AcousticModel(nn.Module):
     def forward(self, tokens, text_lens, durations, pitch_frames, max_frames=None, bert=None):
         """Teacher-forced pass for training. Returns predictions for all losses."""
         x, mask = self.encode(tokens, text_lens)
-        h = self.predictor_input(x, bert)
-        log_dur_pred = self.duration_predictor(h, mask)
-        pitch_pred = self.pitch_predictor(h, mask)
+        log_dur_pred = self.duration_predictor(self.duration_input(x, bert, tokens), mask)
+        pitch_pred = self.pitch_predictor(self.pitch_input(x, bert, tokens), mask)
         mel, mel_post, frame_lens = self.decode(x, durations, pitch_frames, max_frames)
         return mel, mel_post, log_dur_pred, pitch_pred, frame_lens
 
-    @torch.no_grad()
     def pitch_input(self, x, bert=None, tokens=None):
         if self.config.pitch_from == "bert":
             return self.pitch_token_embed(tokens) + self.pitch_bert_proj(bert)
         return self.predictor_input(x, bert)
 
+    def duration_input(self, x, bert=None, tokens=None):
+        if getattr(self.config, "dur_from", "encoder") == "bert":
+            return self.dur_token_embed(tokens) + self.dur_bert_proj(bert)
+        return self.predictor_input(x, bert)
+
     def predict_prosody(self, x, mask, bert=None, tokens=None):
         """Learned prosody for encoded tokens: (frames per token, normalized pitch per token)."""
-        frames = torch.exp(self.duration_predictor(self.predictor_input(x, bert), mask)) - 1
+        frames = torch.exp(self.duration_predictor(self.duration_input(x, bert, tokens), mask)) - 1
         return frames.clamp(min=0), self.pitch_predictor(self.pitch_input(x, bert, tokens), mask)
