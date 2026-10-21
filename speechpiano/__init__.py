@@ -29,7 +29,7 @@ DEFAULT_CMUDICT = Path(__file__).resolve().parents[1] / "data" / "cmudict" / "cm
 class TTS:
     def __init__(self, sample_rate: int = 16000, pitch: float = 110.0, rate: float = 1.0,
                  expressiveness: float = 1.0, lexicon: Lexicon | None = None, seed: int | None = 0,
-                 cmudict: str | Path | None = "auto"):
+                 cmudict: str | Path | None = "auto", lang: str = "en"):
         """
         sample_rate: output rate in Hz (8000 or higher).
         pitch: baseline voice pitch in Hz (~110 male, ~200 for a higher voice).
@@ -39,13 +39,21 @@ class TTS:
         dictionary-free, or a path. Pronunciation order: built-in lexicon, then CMUdict,
         then the neural G2P model (if trained), then letter-to-sound rules. Ignored when
         ``lexicon`` is passed.
+        lang: "en" (default) or "ko" (Korean front end and voice, speechpiano.ko).
         """
         if sample_rate < 8000:
             raise ValueError("sample_rate must be at least 8000 Hz")
+        if lang not in ("en", "ko"):
+            raise ValueError("lang must be 'en' or 'ko'")
+        self.lang = lang
         self.sample_rate = sample_rate
         self.pitch = pitch
         self.rate = rate
         self.expressiveness = expressiveness
+        if lang == "ko":
+            from .ko import KoreanG2P
+            self.ko_g2p = KoreanG2P()
+            cmudict = None  # the English lexicon is unused; skip loading CMUdict
         if lexicon is None:
             lexicon = Lexicon()
             path = DEFAULT_CMUDICT if cmudict == "auto" else cmudict
@@ -59,6 +67,9 @@ class TTS:
 
     # -- front end -------------------------------------------------------------------
     def _phrases(self, text: str) -> list[tuple[list[tuple[str, Pron]], str]]:
+        if self.lang == "ko":
+            from .ko import text_to_phrases
+            return text_to_phrases(text, self.ko_g2p)
         phrases = normalize(text, known_word=lambda w: w in self.lexicon)
         self.g2p.prefetch(w for p in phrases for w in p.words)  # batch the neural G2P
         out = []
@@ -72,14 +83,21 @@ class TTS:
         return out
 
     def phonemize(self, text: str) -> str:
-        """Return the ARPAbet transcription; words separated by spaces, phrases by ' | '."""
+        """Return the ARPAbet transcription (Korean phones for lang="ko"); phones separated
+        by spaces, words by ' / ', phrases by ' | '."""
+        fmt = (lambda pron: " ".join(p for p, _ in pron)) if self.lang == "ko" else format_pron
         out = []
         for words, punct in self._phrases(text):
-            out.append(" / ".join(format_pron(p) for _, p in words) + (f" {punct}" if punct else ""))
+            out.append(" / ".join(fmt(p) for _, p in words) + (f" {punct}" if punct else ""))
         return " | ".join(out)
 
     # -- synthesis -------------------------------------------------------------------
     def _render(self, phrases) -> np.ndarray:
+        if self.lang == "ko":
+            from .ko.formant import plan as ko_plan
+            utt = ko_plan(phrases, rate=self.rate, pitch=self.pitch,
+                          expressiveness=self.expressiveness)
+            return synth.render(utt, self.sample_rate, seed=self.seed)
         utt = prosody.plan(phrases, rate=self.rate, pitch=self.pitch,
                            expressiveness=self.expressiveness)
         return synth.render(utt, self.sample_rate, seed=self.seed)

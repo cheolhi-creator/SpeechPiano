@@ -31,6 +31,8 @@ class Segment:
     accent: bool = False
     dur_ms: float = 0.0
     word_final: bool = False
+    release: float | None = None  # burst strength override (0 = unreleased stop)
+    release_frac: float | None = None  # affricate frication share of the segment (default 0.6)
 
 
 @dataclass
@@ -46,6 +48,7 @@ class Utterance:
     phrases: list[PhraseSpan]
     f0: np.ndarray  # Hz per frame
     frame_ms: float
+    phones: dict | None = None  # phone inventory for the synthesizer; None = English PHONES
 
 
 def _postvocalic(rest: Pron, final_word: bool) -> float:

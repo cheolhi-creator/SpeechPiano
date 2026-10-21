@@ -145,7 +145,6 @@ class NeuralTTS:
         2 semitones of overshoot), before pitch_shift / pitch_range, so deliberate shifts
         are kept. None disables it."""
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        self.g2p = make_g2p(cmudict if cmudict and Path(cmudict).exists() else None)
         if acoustic is None:
             checkpoint = ACOUSTIC_MODELS.get(str(checkpoint), checkpoint)
             ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
@@ -158,6 +157,21 @@ class NeuralTTS:
             raise ValueError("stats are required when passing an acoustic model directly")
         self.acoustic = acoustic.to(self.device)
         self.stats = stats
+        # The voice's language is recorded in its training stats (tools/neural/preprocess_ko.py).
+        self.lang = stats.get("lang", "en")
+        if self.lang == "ko":
+            from ..ko import KoreanG2P
+            from ..ko.symbols import SYMBOL_ID as KO_SYMBOL_ID
+            self.g2p = KoreanG2P()
+            self.symbol_id = KO_SYMBOL_ID
+            caps = Path(__file__).with_name("duration_caps_ko.json")
+            self.duration_caps = json.loads(caps.read_text(encoding="utf-8"))["caps"] if caps.exists() else {}
+            if pitch_ceiling == DEFAULT_PITCH_CEILING:  # that ceiling is the LJSpeech speaker's
+                pitch_ceiling = math.exp(stats["lf0_mean"] + 2.0 * stats["lf0_std"])
+        else:
+            self.g2p = make_g2p(cmudict if cmudict and Path(cmudict).exists() else None)
+            self.symbol_id = SYMBOL_ID
+            self.duration_caps = DURATION_CAPS
         path = VOCODERS.get(str(vocoder), vocoder)
         if not Path(path).exists():
             raise FileNotFoundError(f"vocoder checkpoint {path} not found"
@@ -174,7 +188,16 @@ class NeuralTTS:
 
     # -- front end -------------------------------------------------------------------
     def _phrases(self, text: str):
+        if self.lang == "ko":
+            from ..ko import text_to_phrases as ko_text_to_phrases
+            return ko_text_to_phrases(text, self.g2p)
         return text_to_phrases(text, self.g2p)
+
+    def _symbols(self, phrases) -> list[str]:
+        if self.lang == "ko":
+            from ..ko.symbols import phrases_to_symbols as ko_phrases_to_symbols
+            return ko_phrases_to_symbols(phrases)
+        return phrases_to_symbols(phrases)
 
     def _rule_tracks(self, phrases, speed: float) -> tuple[np.ndarray, list[np.ndarray]]:
         """Per-token durations (ms) and pitch contours (Hz) from the formant backend's
@@ -233,9 +256,9 @@ class NeuralTTS:
         phrases = self._phrases(text)
         if not phrases:
             return Plan([BOS, EOS], np.zeros(2, dtype=np.int64), np.zeros(0))
-        symbols = phrases_to_symbols(phrases)
+        symbols = self._symbols(phrases)
         self.acoustic.eval()
-        tokens = torch.tensor([[SYMBOL_ID[s] for s in symbols]], device=self.device)
+        tokens = torch.tensor([[self.symbol_id[s] for s in symbols]], device=self.device)
         x, mask = self.acoustic.encode(tokens, torch.tensor([len(symbols)], device=self.device))
         bert = None
         if getattr(self.acoustic.config, "bert_dim", 0):
@@ -246,6 +269,8 @@ class NeuralTTS:
             feats = self._bert.token_features(symbols, words)
             bert = torch.from_numpy(feats)[None].to(self.device)
         pred_frames, pred_pitch = self.acoustic.predict_prosody(x, mask, bert, tokens)
+        if self.lang != "en" and "rules" in (durations, pitch):
+            raise ValueError("rule-based durations/pitch are only available for English voices")
         rules = self._rule_tracks(phrases, speed) if "rules" in (durations, pitch) else None
         if rules is not None:
             assert len(rules[0]) == len(symbols), (len(rules[0]), len(symbols))
@@ -256,9 +281,10 @@ class NeuralTTS:
         elif durations == "learned":
             frames = torch.round(pred_frames[0] / speed).long().cpu().numpy()
             if cap_durations:
-                caps = np.array([round(DURATION_CAPS.get(s, 10**6) / speed) for s in symbols])
+                caps = np.array([round(self.duration_caps.get(s, 10**6) / speed) for s in symbols])
                 frames = np.minimum(frames, np.maximum(caps, 1))
-                frames = join_stops(symbols, frames)
+                if self.lang == "en":
+                    frames = join_stops(symbols, frames)
         else:
             raise ValueError("durations must be 'learned' or 'rules'")
         frames[0] = max(frames[0], 1)
@@ -292,7 +318,7 @@ class NeuralTTS:
         if plan.frames.sum() == 0:
             return np.zeros(0, dtype=np.float32)
         assert len(plan.f0_hz) == plan.frames.sum(), "f0_hz must have one value per frame"
-        tokens = torch.tensor([[SYMBOL_ID[s] for s in plan.symbols]], device=self.device)
+        tokens = torch.tensor([[self.symbol_id[s] for s in plan.symbols]], device=self.device)
         x, _ = self.acoustic.encode(tokens, torch.tensor([len(plan.symbols)], device=self.device))
         durs = torch.from_numpy(np.asarray(plan.frames, dtype=np.int64))[None].to(self.device)
         f0 = soft_limit_pitch(plan.f0_hz, *self.pitch_guard) if self.pitch_guard else plan.f0_hz

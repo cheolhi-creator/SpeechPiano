@@ -98,6 +98,7 @@ class Antiresonator(Resonator):
 def _frame_targets(utt: Utterance) -> dict[str, np.ndarray]:
     """Fill per-frame target values for every parameter track."""
     segs = utt.segments
+    inv = utt.phones or PHONES
     n = sum(s.frames for s in segs)
     t = {k: np.zeros(n) for k in TRACKS}
     for k in ("F1", "F2", "F3"):
@@ -108,7 +109,7 @@ def _frame_targets(utt: Utterance) -> dict[str, np.ndarray]:
 
     def next_sonorant(i: int) -> Phone | None:
         for s in segs[i + 1:]:
-            p = PHONES[s.phone]
+            p = inv[s.phone]
             if p.kind == SIL:
                 return None
             if p.is_sonorant:
@@ -119,7 +120,7 @@ def _frame_targets(utt: Utterance) -> dict[str, np.ndarray]:
 
     pos = 0
     for i, seg in enumerate(segs):
-        p = PHONES[seg.phone]
+        p = inv[seg.phone]
         sl = slice(pos, pos + seg.frames)
         m = seg.frames
         pos += m
@@ -154,7 +155,8 @@ def _frame_targets(utt: Utterance) -> dict[str, np.ndarray]:
         if p.kind == STOP or p.kind == AFFR:
             # Closure, then a release (burst for stops, frication for affricates).
             if p.kind == AFFR:
-                release = max(1, m * 6 // 10)
+                frac = 0.6 if seg.release_frac is None else seg.release_frac
+                release = max(1, round(m * frac))
             else:  # burst length grows from lips to velum (~5, 10, 15 ms)
                 release = min(BURST_FRAMES[p.place], max(1, m // 3))
             closure = slice(sl.start, sl.stop - release)
@@ -177,16 +179,17 @@ def _frame_targets(utt: Utterance) -> dict[str, np.ndarray]:
                 fc, fb, gain, bypass = BURST[p.place]
                 if p.place == "velar" and nxt is not None:
                     fc = float(np.clip(onset, 1500.0, 3000.0))
-            gain *= _release_strength(seg, segs[i + 1] if i + 1 < len(segs) else None)
+            gain *= (seg.release if seg.release is not None
+                     else _release_strength(seg, segs[i + 1] if i + 1 < len(segs) else None, inv))
             t["AF"][rel] = gain * (0.5 if p.voiced else 1.0)
             t["AV"][rel] = 0.3 if p.voiced else 0.0
             t["FC"][rel], t["FB"][rel], t["FY"][rel] = fc, fb, bypass
             continue
 
-        if seg.phone == "_asp" and i > 0 and PHONES[segs[i - 1].phone].kind == STOP and nxt:
+        if seg.phone == "_asp" and i > 0 and inv[segs[i - 1].phone].kind in (STOP, AFFR) and nxt:
             # Aspiration is excited while the articulators move: formants glide from the
             # stop's locus to the vowel, so the place cue is heard in the noise.
-            start = np.array(PHONES[segs[i - 1].phone].formants, dtype=float)
+            start = np.array(inv[segs[i - 1].phone].formants, dtype=float)
             frac = (np.arange(m) / m)[:, None]
             track = (1 - frac) * start + frac * np.array(formants)
             t["F1"][sl], t["F2"][sl], t["F3"][sl] = track.T
@@ -210,14 +213,14 @@ def _frame_targets(utt: Utterance) -> dict[str, np.ndarray]:
     return t
 
 
-def _release_strength(seg, nxt_seg) -> float:
+def _release_strength(seg, nxt_seg, inv=PHONES) -> float:
     """Inside a word, English stops are unreleased before another stop or a nasal
     ("doctor", "kicked"). Before a consonant across a word boundary they get a weak
     release: a full burst sounds like an extra onset, none at all loses the stop
     (short bottle -> "shore bottle")."""
     if seg.phone in ("CH", "JH") or nxt_seg is None:
         return 1.0
-    nxt = PHONES[nxt_seg.phone]
+    nxt = inv[nxt_seg.phone]
     if nxt.kind in (SIL, ASP) or nxt.is_vowel:
         return 1.0
     if seg.word_final:

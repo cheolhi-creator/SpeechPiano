@@ -23,9 +23,7 @@ from data import CHECKPOINTS, FEATURES, ROOT, load_utterances, make_batches, pad
 from speechpiano.neural.audio import interpolate_f0
 from speechpiano.neural.model import (AcousticConfig, AcousticModel, expand_token_values,
                                       lengths_to_mask, smooth_frames)
-from speechpiano.neural.symbols import SYMBOLS
-
-SAMPLE_TEXT = "The quick brown fox jumps over the lazy dog. Can you hear me?"
+from lang import SAMPLE_TEXT, SYMBOLS
 
 
 def prepare(utts, stats, train_predictors: bool = True):

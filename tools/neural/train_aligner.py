@@ -13,7 +13,7 @@ import torch
 
 from data import CHECKPOINTS, FEATURES, load_utterances, make_batches, pad_stack
 from speechpiano.neural.aligner import Aligner, forward_sum_loss, monotonic_alignment
-from speechpiano.neural.symbols import SYMBOLS
+from lang import SYMBOLS
 
 
 def batch_tensors(utts, idx, dev):

@@ -12,8 +12,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-FEATURES = ROOT / "data" / "features"
-CHECKPOINTS = ROOT / "data" / "checkpoints"
+from lang import CHECKPOINTS, FEATURES  # noqa: E402  (SP_LANG picks the voice)
 N_VAL = 64
 
 
