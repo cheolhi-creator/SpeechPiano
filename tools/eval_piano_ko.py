@@ -18,6 +18,9 @@ interrupted run resumes; transcripts are cached in samples/piano_ko/results.json
 
 python tools/eval_piano_ko.py --variants fit-cons2000-k48,fit-cons1000-k48 [--n 12]
 python tools/eval_piano_ko.py --rescore     # recompute metrics from the cached transcripts
+python tools/eval_piano_ko.py --source neural --speed 0.5 --out samples/piano_ko_tts05 --variants fit-cons250-c4-k48
+    # same sentences spoken by the neural Korean voice (KSS speaker) at half speed. By ear the
+    # half-speed voice repeats or splits consonants (the model never saw phones held that long)
 """
 from __future__ import annotations
 
@@ -111,8 +114,19 @@ def main():
     ap.add_argument("--n", type=int, default=12)
     ap.add_argument("--model", default="large-v3")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--played", default="",
+                    help="comma list of extra conditions to judge as already rendered in samples/piano_ko/<name>/ "
+                         "(e.g. tools/midi_playback.py output); nothing is fitted for them")
+    ap.add_argument("--source", choices=["kss", "neural"], default="kss",
+                    help="kss: the recordings; neural: the same texts spoken by the neural Korean voice")
+    ap.add_argument("--speed", type=float, default=1.0, help="neural voice speaking-rate multiplier")
+    ap.add_argument("--checkpoint", default="data/ko/checkpoints/acoustic_latest.pt")
+    ap.add_argument("--out", default=None, help="results folder (default samples/piano_ko)")
     ap.add_argument("--rescore", action="store_true")
     args = ap.parse_args()
+    global OUT
+    if args.out:
+        OUT = ROOT / args.out
     OUT.mkdir(parents=True, exist_ok=True)
     res_path = OUT / "results.json"
     saved = json.loads(res_path.read_text(encoding="utf-8")) if res_path.exists() else {"rows": [], "stats": {}}
@@ -122,7 +136,17 @@ def main():
         print_summary(summary)
         return
 
-    clips = [(Path(p).stem, t, trim(load_16k(Path(p)))) for p, t in kss_heldout(args.n)]
+    if args.source == "kss":
+        clips = [(Path(p).stem, t, trim(load_16k(Path(p)))) for p, t in kss_heldout(args.n)]
+    else:
+        from scipy.signal import resample_poly
+        from speechpiano.neural import NeuralTTS
+        tts = NeuralTTS(checkpoint=ROOT / args.checkpoint, device="cpu")
+        g = np.gcd(SR, tts.sample_rate)
+        clips = [(Path(p).stem, t, trim(resample_poly(tts.synthesize(t, speed=args.speed), SR // g,
+                                                      tts.sample_rate // g).astype(np.float32)))
+                 for p, t in kss_heldout(args.n)]
+        del tts
     dur = sum(len(x) for _, _, x in clips) / SR
     print(f"{len(clips)} KSS clips, {dur:.1f} s after trimming", flush=True)
     (OUT / "original").mkdir(exist_ok=True)
@@ -161,6 +185,16 @@ def main():
             stats.setdefault(spec, {}).setdefault("fit_seconds", {})[cid] = secs
         stats[spec].update(notes_per_second=n_notes / dur, fit_seconds_per_audio_second=fit_s / dur)
         print(f"{spec}: {n_notes / dur:.0f} notes/s", flush=True)
+
+    for name in [v.strip() for v in args.played.split(",") if v.strip()]:
+        audio[name] = {cid: load_16k(OUT / name / f"{cid}.wav") for cid, _, _ in clips}
+        pb = OUT / name / "playback.json"
+        if pb.exists():
+            rep = json.loads(pb.read_text())
+            n = sum(c["notes"] for c in rep["clips"].values())
+            stats[name] = {"notes_per_second": n / dur,
+                           "stolen_share": sum(c["stolen"] for c in rep["clips"].values()) / n,
+                           "delay_ms_median": float(np.median([c["delay_ms_median"] for c in rep["clips"].values()]))}
 
     # 2. Judge. Cached rows are reused when the audio was not re-rendered this run.
     done = {(r["condition"], r["id"]) for r in saved["rows"]}
