@@ -109,6 +109,30 @@ much they can follow on re-listening. One listener (the project's author), one s
   "A telegraphic message, then you would advance ... criminal detention". Once the text is
   known, "most of it" can be followed on the harmonics versions.
 
+### Korean (`tools/eval_piano_ko.py`)
+
+The same fit, unchanged, on 12 held-out KSS recordings (female voice actor; silences
+trimmed to 0.15 s, 33 s in all). Judges: Whisper large-v3 (`language="ko"`, VAD filter)
+scored as Hangul-syllable CER, and the fine-tuned Korean wav2vec2 phone model (PER).
+
+| Condition | Notes/s | CER | PER | Exact sentences |
+|---|---|---|---|---|
+| original recording | – | 0.7% | 11.0% | 11/12 |
+| fit-cons2000-k48 | 1,962 | 2.6% | 23.5% | 10/12 |
+| fit-cons1000-k48 | 970 | 3.3% | 33.3% | 9/12 |
+| fit-cons700-k48 | 673 | 149.7% | 39.0% | 7/12 |
+
+The CER is dominated by one 0.5 s, two-syllable clip ("세 분"), which every piano version
+loses (at 700 notes/s Whisper loops on it); without it CER is 0.0 / 0.7 / 2.0 / 4.6%.
+Whisper's language model fills in a lot here: PER doubles even at 2,000 notes/s, against
+4.3% -> 4.9% in English.
+
+A native listener did far better than the phone model. In a blind test (12 fresh
+sentences, 4 per method), they typed 140 of 153 syllables (92%) correctly: 700 notes/s 37/37
+(including "세 분"), 1,000 notes/s 46/59, 2,000 notes/s 57/57. The 1,000 group happened to
+hold the hardest sentence, so these three numbers don't rank the methods. The result does
+mean everyday Korean survives even the ~700 notes/s a DIN-MIDI piano can take.
+
 ### Consonant layers (Stage 4)
 
 The listening test showed rhythm and vowels surviving and consonants lost. Three loss views
