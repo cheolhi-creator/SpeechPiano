@@ -23,6 +23,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
 SR = 22050
+TRIM_NATS = 5.0  # frames whose loudest mel band is within this of the clip peak are speech
+TRIM_PAD = 4  # frames of silence kept at each end (~46 ms)
 _ARGS = None
 _G2P = None
 
@@ -62,6 +64,13 @@ def process(item):
         audio = audio * (0.99 / peak)
     mel = mel_spectrogram(torch.from_numpy(audio)).numpy()
     f0 = yin_f0(audio)[: mel.shape[1]]
+    # KSS clips carry ~0.6 s of silence before and ~0.5 s after the speech; LJSpeech is
+    # trimmed. Untrimmed, the aligner has nowhere to put it (^ and $ take ~1 frame), so it
+    # stretches neighbouring phones and squeezes others to one frame. Keep ~46 ms each side.
+    level = mel.max(0)  # each frame's loudest band, so initial ㅅ/ㅎ count as speech
+    loud = np.flatnonzero(level > level.max() - TRIM_NATS)
+    a, b = max(0, loud[0] - TRIM_PAD), min(mel.shape[1], loud[-1] + 1 + TRIM_PAD)
+    mel, f0 = mel[:, a:b], f0[a:b]
     ids = np.array(encode(text_to_symbols(text, _G2P)), dtype=np.int16)
     np.savez(Path(_ARGS.out) / f"{utt_id}.npz", tokens=ids, mel=mel.astype(np.float16),
              f0=f0.astype(np.float32))

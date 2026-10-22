@@ -25,12 +25,26 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from eval_wer import edit_distance, load_16k  # noqa: E402
+from eval_wer import edit_distance  # noqa: E402
 from ko_sentences import NORMAL, RULES, SUS, kss_heldout  # noqa: E402
 from speechpiano.ko import normalize  # noqa: E402
 from speechpiano.ko.hangul import decompose, is_syllable  # noqa: E402
 
 SETS = {"normal": NORMAL, "sus": SUS, "rules": RULES}
+
+
+def load_16k(path: Path):
+    """16-bit WAV -> mono float32 at 16 kHz (KSS is stereo 44.1 kHz)."""
+    import wave
+
+    import numpy as np
+    from scipy.signal import resample_poly
+    with wave.open(str(path)) as w:
+        x = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32768
+        x = x.reshape(-1, w.getnchannels()).mean(1)
+        sr = w.getframerate()
+    g = np.gcd(16000, sr)
+    return resample_poly(x, 16000 // g, sr // g).astype(np.float32)
 
 
 def syllable_units(text: str) -> list[str]:
@@ -64,7 +78,7 @@ def make_renderer(args):
     if args.backend == "neural":
         from speechpiano.neural import NeuralTTS
         kw = {"checkpoint": args.checkpoint} if args.checkpoint else {}
-        tts = NeuralTTS(**kw, vocoder=args.vocoder)
+        tts = NeuralTTS(**kw, vocoder=args.vocoder, device=args.device)
         return (lambda text, path: tts.save(text, path, durations=args.durations,  # noqa: E731
                                             pitch=args.pitch)), tts
     return None, None
@@ -82,6 +96,7 @@ def main():
     ap.add_argument("--name", default=None, help="output folder name under samples/ko/")
     ap.add_argument("--model", default="large-v3")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--device", default="cpu", help="synthesis device; cpu keeps the GPU free for training")
     args = ap.parse_args()
 
     chosen = [s for s in args.sets.split(",") if s]
@@ -111,8 +126,11 @@ def main():
         tot = {"errors": 0, "chars": 0, "jamo_errors": 0, "jamo": 0}
         exact = 0
         for k, (_, text) in enumerate(sets[set_name]):
+            # The VAD filter keeps Whisper from filling trailing silence with stock subtitle
+            # lines (자막은 설정에서 선택하실 수 있습니다), which it did on real KSS clips.
             segs, _ = asr.transcribe(load_16k(files[(set_name, k)]), beam_size=5, language="ko",
-                                     condition_on_previous_text=False, temperature=0.0)
+                                     condition_on_previous_text=False, temperature=0.0,
+                                     vad_filter=True)
             hyp = " ".join(s.text.strip() for s in segs)
             sc = score(text, hyp)
             for key in tot:

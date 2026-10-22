@@ -1,12 +1,16 @@
-"""Korean phoneme-level intelligibility (coarse), with the multilingual espeak wav2vec2.
+"""Korean phoneme-level intelligibility.
 
-The local recognizer (data/wav2vec2/lv60-espeak, see phoneme_eval.py) has Korean's
+Default recognizer: the Korean phone model fine-tuned on Zeroth-Korean
+(tools/asr_ko/train_phone_ctc.py, data/ko/wav2vec2-phone), scored on the full phone set
+including the tense series. Without it, the coarse fallback below is used.
+
+Coarse fallback: the local recognizer (data/wav2vec2/lv60-espeak, see phoneme_eval.py) has Korean's
 aspirated stops but no tense ones, no ɰ and no unreleased finals, so both sides are
 mapped to coarse classes: lax and tense merge (k, kk -> K), aspirated stays apart
 (kh -> KH), ɾ/l merge, finals score as their stop. It still catches what Whisper
 repairs from context: missed nasalization (국물 said 국물, not 궁물), liaison,
-palatalization, ㅎ aspiration and vowel quality. A fine-tuned Korean phone recognizer
-replaces this later (plan phase 4).
+palatalization, ㅎ aspiration and vowel quality. On real KSS speech it still gives
+~41% PER (ㅡ and ㅓ are almost always misheard), so treat its numbers as relative.
 
 python tools/ko_phoneme_eval.py samples/ko/real samples/ko/neural
 """
@@ -22,6 +26,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
 from phoneme_eval import MODEL_DIR  # noqa: E402
+
+FINE_MODEL_DIR = ROOT / "data" / "ko" / "wav2vec2-phone"
 
 # Korean phone (speechpiano.ko.phones) -> coarse class. ɰ is dropped: the model has none.
 KO_TO_CLASS = {
@@ -73,6 +79,37 @@ def align(ref: list[str], hyp: list[str]):
     return int(d[n, m]), ops[::-1]
 
 
+def expected_phones(text: str) -> list[str]:
+    from speechpiano.ko import text_to_phrases
+    return [p for words, _ in text_to_phrases(text) for _, pron in words for p, _ in pron]
+
+
+class KoPhoneRecognizer:
+    """The fine-tuned Korean phone model: emits speechpiano.ko phone names."""
+    fine = True
+
+    def __init__(self, model_dir: Path = FINE_MODEL_DIR, threads: int = 8):
+        import torch
+        from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2ForCTC
+        torch.set_num_threads(threads)
+        self.torch = torch
+        self.fe = Wav2Vec2FeatureExtractor.from_pretrained(model_dir)
+        self.model = Wav2Vec2ForCTC.from_pretrained(model_dir).eval()
+        vocab = json.loads((Path(model_dir) / "vocab.json").read_text(encoding="utf-8"))
+        self.id_to_phone = {i: p for p, i in vocab.items()}
+
+    def __call__(self, audio_16k) -> list[str]:
+        x = self.fe(audio_16k, sampling_rate=16000, return_tensors="pt").input_values
+        with self.torch.no_grad():
+            ids = self.model(x).logits[0].argmax(-1).tolist()
+        out, prev = [], None
+        for i in ids:
+            if i != prev and i != 0:
+                out.append(self.id_to_phone[i])
+            prev = i
+        return out
+
+
 def expected_classes(text: str) -> list[str]:
     from speechpiano.ko import text_to_phrases
     out = []
@@ -83,6 +120,7 @@ def expected_classes(text: str) -> list[str]:
 
 
 class KoPhonemeRecognizer:
+    fine = False
     def __init__(self, model_dir: Path = MODEL_DIR, threads: int = 8):
         import torch
         from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2ForCTC
@@ -114,14 +152,14 @@ class KoPhonemeRecognizer:
 
 def score_folder(rec, folder: Path) -> dict:
     """Rescore an eval_ko.py output folder (its results.json lists each wav)."""
-    from eval_wer import load_16k
+    from eval_ko import load_16k
     data = json.loads((folder / "results.json").read_text(encoding="utf-8"))
     per_set = collections.defaultdict(lambda: [0, 0])
     trouble, seen = collections.Counter(), collections.Counter()
     confusions = collections.defaultdict(collections.Counter)
     details = []
     for r in data["results"]:
-        ref = expected_classes(r["ref"])
+        ref = expected_phones(r["ref"]) if getattr(rec, "fine", False) else expected_classes(r["ref"])
         hyp = rec(load_16k(Path(r["wav"])))
         errors, ops = align(ref, hyp)
         per_set[r["set"]][0] += errors
@@ -149,8 +187,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("folders", nargs="+", help="output folders of tools/eval_ko.py")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--coarse", action="store_true", help="use the espeak model even if the Korean one exists")
     args = ap.parse_args()
-    rec = KoPhonemeRecognizer(threads=args.threads)
+    if FINE_MODEL_DIR.joinpath("config.json").exists() and not args.coarse:
+        rec = KoPhoneRecognizer(threads=args.threads)
+    else:
+        print("coarse espeak recognizer (fine-tuned Korean model not found or --coarse)")
+        rec = KoPhonemeRecognizer(threads=args.threads)
     for f in args.folders:
         res = score_folder(rec, Path(f))
         line = "  ".join(f"{s} PER {100 * v['per']:4.1f}%" for s, v in res["summary"].items())

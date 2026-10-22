@@ -11,6 +11,8 @@ normalization, pronunciation, rule-based prosody):
   model trained here on LJSpeech, plus a pretrained HiFi-GAN vocoder. It sounds far
   more natural, and durations and pitch are still explicit, editable inputs.
 
+Both backends also speak Korean (see [Korean](#korean)).
+
 ## Formant backend
 
 ```python
@@ -159,6 +161,115 @@ in docs/piano_eval.md.
 Method: [docs/piano_method.md](docs/piano_method.md); results:
 [docs/piano_eval.md](docs/piano_eval.md).
 
+## Korean
+
+Both backends also speak Korean (Seoul standard), with a front end written here and a
+neural voice trained on KSS. Korean speech recognition is used only for evaluation.
+
+```python
+from speechpiano import TTS
+from speechpiano.neural import NeuralTTS
+
+TTS(lang="ko").save("같이 밥 먹을 사람 있어요?", "ko_formant.wav")   # male formant voice, 16 kHz
+tts = NeuralTTS(checkpoint="data/ko/checkpoints/acoustic_latest.pt")  # female (KSS), 22.05 kHz
+tts.save("국물이 끓으면 불을 줄이세요.", "ko_neural.wav")
+print(TTS(lang="ko").phonemize("국물이 맛있어요"))   # k u ng m u r i / m a s i ss eo j o
+```
+
+`NeuralTTS` reads the language from the checkpoint. Rule-based durations and pitch are
+English-only. The command line (`python -m speechpiano`) has no Korean option yet.
+
+| Part | Module | What it does |
+|---|---|---|
+| Normalization | `ko/normalize.py` | Sino-Korean numbers by default, native numbers before counters (세 개, 스무 살, 첫 번째), 6월/10월 as 유월/시월, phone numbers digit by digit, Latin letters by their Korean names (TV → 티브이) |
+| G2P | `ko/hangul.py`, `ko/g2p.py` | Hangul decomposed by Unicode arithmetic; the standard pronunciation rules (표준 발음법) without a morphological analyzer: liaison (값이 → 갑씨), ㅎ deletion and aspiration (좋고 → 조코), palatalization (같이 → 가치), cluster simplification, final neutralization, post-obstruent tensing (학교 → 학꾜), nasalization (국물 → 궁물, 종로 → 종노), lateralization (신라 → 실라), ㅢ/ㅖ reductions and the particle 의 → 에. Connected-speech changes across words within a phrase (밥 먹어 → 밤 머거, 할 수 → 할 쑤). Cases that need morphology use heuristics (Sino-Korean ㄹ+ㄷ/ㅅ/ㅈ tensing) and a small exception lexicon (문법 → 문뻡, 맛있다 → 마싣따) |
+| Phones | `ko/phones.py`, `ko/symbols.py` | 33 pronounced phones: lax/tense/aspirated stops and affricates (k kk kh ...), unreleased finals (k_ t_ p_), flap r vs lateral l, glides j w ɰ, vowels i e a ʌ o u ɯ (ㅐ/ㅔ merged). No stress |
+| Formant voice | `ko/formant.py` | Korean vowel targets (male, after Yang 1996); three-way stops by aspiration length (lax ~45 ms, aspirated ~85 ms, tense none), lax stops voiced inside words, short Korean affricate frication, clear ㄹ and a tapped ㄹ, final ㅇ with a vowel-dependent velar pinch; accentual-phrase intonation (L H ... L H, or H H ... L H after a tense/aspirated consonant, ㅅ or ㅎ), statement fall and question rise |
+| Neural voice | `neural/` (unchanged) | The English architecture, aligner and recipe with the Korean symbol table; the vocoder is still the LJSpeech-trained NSF one |
+
+### Training the Korean voice
+
+Data is not included. KSS (Korean Single Speaker, Kyubyong Park, CC BY-NC-SA 4.0:
+non-commercial; a model trained on it inherits that) came from the Hugging Face mirror
+`Bingsu/KSS_Dataset` (Parquet). The mirror has no file names, so clips are numbered in
+transcript order. Zeroth-Korean (OpenSLR 40, CC BY 4.0) trains the phone recognizer.
+
+```
+python tools/neural/kss_from_parquet.py data/kss/parquet --out data/kss   # -> wavs + transcript.v.1.4.txt
+python tools/neural/preprocess_ko.py                       # mel, F0, tokens -> data/ko/features
+SP_LANG=ko python tools/neural/train_aligner.py --steps 30000   # ~10 min + extraction
+SP_LANG=ko python tools/neural/duration_caps.py
+SP_LANG=ko python tools/neural/train_acoustic.py --steps 100000 # ~14.5 h on a GTX 1080
+```
+
+`SP_LANG=ko` points the training scripts at the Korean symbols, `data/ko/features` and
+`data/ko/checkpoints` (`tools/neural/lang.py`). KSS clips carry ~0.6 s of silence before
+and ~0.5 s after the speech; `preprocess_ko.py` trims it to ~46 ms. Untrimmed, the
+aligner squeezed 12% of tokens to one frame (path attention 0.36); trimmed, it matches
+the English aligner (0.65, 1.2% one-frame tokens).
+
+### Korean evaluation
+
+```
+python tools/eval_ko.py --backend real --sets kss          # human ceiling
+python tools/eval_ko.py --backend formant
+python tools/eval_ko.py --backend neural --checkpoint data/ko/checkpoints/acoustic_latest.pt
+python tools/ko_phoneme_eval.py samples/ko/<folder> [...]  # phone error rate
+python tools/asr_ko/train_phone_ctc.py --steps 15000       # once: the Korean phone recognizer, ~10 h
+```
+
+`eval_ko.py` transcribes with Whisper large-v3 (`faster-whisper`, CPU int8, `language="ko"`,
+VAD filter on: without it Whisper filled trailing silence with a stock subtitle line).
+Scores are character error rates over Hangul syllables with spaces ignored, since Korean
+word spacing is inconsistent; reference and transcript go through the same normalizer.
+Sets have 24 sentences each (`tools/ko_sentences.py`): **normal**, **sus** (grammatical
+nonsense), **rules** (dense in liaison, nasalization, tensing, palatalization...), and
+**kss** (24 held-out KSS clips).
+
+Character error rate (Whisper large-v3):
+
+| Backend | normal | sus | rules | kss |
+|---|---|---|---|---|
+| Real recordings (ceiling) | — | — | — | 2.3% |
+| Neural (KSS, step 100k) | 1.0% | 3.1% | 2.2% | 4.1% |
+| Formant | 1.0% | 10.5% | 2.6% | — |
+
+The real recordings' errors are near-homophones (짚고 → 짓고, 수줍음 → 소질붐). Neural
+checkpoints improved through training (`data/ko/checkpoints/cer_by_step.tsv`: sus 6.8% at
+10k, 2.8–4.3% from 40k on).
+
+Phone error rate. The recognizer is wav2vec2 XLS-R 300M (Apache-2.0) fine-tuned here
+with CTC on Zeroth-Korean (51.7 h, held-out speakers: 9.5% PER), with targets from this
+G2P, so it scores the tense series that the English espeak model lacks (that model gives
+41% PER even on real KSS):
+
+| Backend | normal | sus | rules | kss |
+|---|---|---|---|---|
+| Real recordings (ceiling) | — | — | — | 11.8% |
+| Neural (KSS, step 100k) | 18.1% | 10.9% | 14.1% | 13.5% |
+| Formant | 18.6% | 20.7% | 24.4% | — |
+
+Part of every row is the reference being stricter than natural speech: the G2P keeps
+ㅎ between sonorants and the w of 와/워, which Seoul speakers often drop (real KSS misses
+`h` 50% of the time, and the neural voice drops `w` 68%). The formant voice's
+weakest sounds are the unreleased finals: `k_ t_ p_` are missed 75–100% of the time
+(vowel-to-closure transitions were tried and didn't help), and tense ㅉ (80%).
+
+Prosody: on the 64 held-out KSS clips, predicted pitch correlates 0.84 with the real
+speaker's (range ratio 0.98) and durations 0.62. Korean intonation is mostly predictable
+from the phones (the English voice reaches 0.40). Accordingly, KLUE-BERT word features
+(`tools/neural/bert_preprocess_ko.py`, `train_prosody_bert.py`) add nothing measurable:
+0.844 / 0.619 against 0.843 / 0.622 for the same training with the features zeroed. The
+plain model stays the default.
+
+Speaking piano (`tools/eval_piano_ko.py`, 12 held-out KSS clips): Whisper still
+understands the time-aware fit at ~2,000 notes/s almost perfectly (CER 2.6%, 0.7% without
+one 0.5 s clip every version loses), but phone error doubles (11.0% → 23.5%), and at ~1,000
+and ~700 notes/s it is 33% and 39%. A native listener does much better than the phone
+recognizer suggests: in a blind test (4 clips per method, `samples/piano_ko/listening_ko1_*.json`)
+they heard 140 of 153 syllables (92%): all of them at ~2,000 and ~700 notes/s, 78% at
+~1,000. One listener and 4 clips per method is a small sample.
+
 ## Testing
 
 ```
@@ -229,12 +340,13 @@ weaker: it garbles even real recordings.)
 
 ## Known limitations
 
-- Formant backend: English only, one male voice. With the built-in rules its sus WER
+- Formant backend: one male voice per language (English and Korean). With the built-in rules its sus WER
   (6.6%) is now as good as with CMUdict loaded (about 8%), but on new nonsense sentences
   about 18% of words are still misheard, many from rule errors (vowels in words like
   "study", "onion", "sugar", and stress in about 15% of longer words). Weakest sounds: nasals (NG), /v/, and the back vowels
   UH and AO.
-- Neural backend: one voice (the LJSpeech speaker, US-English female). Rule-based
+- Neural backend: one voice per language (the LJSpeech speaker, US-English female; the
+  KSS speaker, Korean female). Rule-based
   prosody targets that speaker's pitch range automatically.
 - The pretrained HiFi-GAN turns hissy at pitches far above the speaker's range
   (400+ Hz), because it learned pitch only from examples. `NeuralTTS` softly compresses
@@ -246,3 +358,9 @@ weaker: it garbles even real recordings.)
   about 85% of the pitch movement. Fine-tuning the vocoder on the acoustic model's own
   spectrograms did not help.
 - Letter-to-sound rules are approximate. Load CMUdict for much better pronunciation.
+- Korean G2P works without a morphological analyzer, so tensing that depends on word
+  structure (unwritten 사이시옷, -ㄹ before dependent nouns) relies on heuristics and a
+  small exception list, and 분 is always read as minutes (3분 → 삼 분, never 세 분). It
+  also keeps ㅎ and the w glide that natural Seoul speech often drops.
+- The Korean neural voice uses the LJSpeech-trained vocoder; whether a KSS-trained one
+  would help hasn't been measured.

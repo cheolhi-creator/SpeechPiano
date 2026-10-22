@@ -275,7 +275,8 @@ class NeuralTTS:
         if getattr(self.acoustic.config, "bert_dim", 0):
             if self._bert is None:
                 from .bert_features import BertEmbedder
-                self._bert = BertEmbedder(device=self.device)
+                kw = {"path": ROOT / "data" / "bert" / "klue-bert-base"} if self.lang == "ko" else {}
+                self._bert = BertEmbedder(device=self.device, **kw)
             words = [w for ws, _ in phrases for w, _ in ws]
             feats = self._bert.token_features(symbols, words)
             bert = torch.from_numpy(feats)[None].to(self.device)
