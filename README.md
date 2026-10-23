@@ -216,7 +216,7 @@ from speechpiano import TTS
 from speechpiano.neural import NeuralTTS
 
 TTS(lang="ko").save("같이 밥 먹을 사람 있어요?", "ko_formant.wav")   # male formant voice, 16 kHz
-tts = NeuralTTS(checkpoint="data/ko/checkpoints/acoustic_latest.pt")  # female (KSS), 22.05 kHz
+tts = NeuralTTS(checkpoint="ko")      # female (KSS), 22.05 kHz; durations from step 5k (below)
 tts.save("국물이 끓으면 불을 줄이세요.", "ko_neural.wav")
 print(TTS(lang="ko").phonemize("국물이 맛있어요"))   # k u ng m u r i / m a s i ss eo j o
 ```
@@ -245,6 +245,7 @@ python tools/neural/preprocess_ko.py                       # mel, F0, tokens -> 
 SP_LANG=ko python tools/neural/train_aligner.py --steps 30000   # ~10 min + extraction
 SP_LANG=ko python tools/neural/duration_caps.py
 SP_LANG=ko python tools/neural/train_acoustic.py --steps 100000 # ~14.5 h on a GTX 1080
+python tools/neural/combine_duration_model.py data/ko/checkpoints/acoustic_latest.pt     data/ko/checkpoints/acoustic_005000.pt data/ko/checkpoints/acoustic_default.pt   # the "ko" default
 ```
 
 `SP_LANG=ko` points the training scripts at the Korean symbols, `data/ko/features` and
@@ -258,7 +259,7 @@ the English aligner (0.65, 1.2% one-frame tokens).
 ```
 python tools/eval_ko.py --backend real --sets kss          # human ceiling
 python tools/eval_ko.py --backend formant
-python tools/eval_ko.py --backend neural --checkpoint data/ko/checkpoints/acoustic_latest.pt
+python tools/eval_ko.py --backend neural --checkpoint ko
 python tools/ko_phoneme_eval.py samples/ko/<folder> [...]  # phone error rate
 python tools/asr_ko/train_phone_ctc.py --steps 15000       # once: the Korean phone recognizer, ~10 h
 ```
@@ -276,7 +277,8 @@ Character error rate (Whisper large-v3):
 | Backend | normal | sus | rules | kss |
 |---|---|---|---|---|
 | Real recordings (ceiling) | — | — | — | 2.3% |
-| Neural (KSS, step 100k) | 1.0% | 3.1% | 2.2% | 4.1% |
+| Neural (`"ko"`: step 100k, durations from step 5k) | 1.8% | 4.3% | 3.3% | 3.8% |
+| Neural (step 100k, its own durations) | 1.0% | 3.1% | 2.2% | 4.1% |
 | Formant | 1.0% | 10.5% | 2.6% | — |
 
 The real recordings' errors are near-homophones (짚고 → 짓고, 수줍음 → 소질붐). Neural
@@ -291,7 +293,8 @@ G2P, so it scores the tense series that the English espeak model lacks (that mod
 | Backend | normal | sus | rules | kss |
 |---|---|---|---|---|
 | Real recordings (ceiling) | — | — | — | 11.8% |
-| Neural (KSS, step 100k) | 18.1% | 10.9% | 14.1% | 13.5% |
+| Neural (`"ko"`: step 100k, durations from step 5k) | 18.8% | 10.8% | 16.1% | 16.1% |
+| Neural (step 100k, its own durations) | 18.1% | 10.9% | 14.1% | 13.5% |
 | Formant | 18.6% | 20.7% | 24.4% | — |
 
 Part of every row is the reference being stricter than natural speech: the G2P keeps
@@ -306,6 +309,25 @@ from the phones (the English voice reaches 0.40). Accordingly, KLUE-BERT word fe
 (`tools/neural/bert_preprocess_ko.py`, `train_prosody_bert.py`) add nothing measurable:
 0.844 / 0.619 against 0.843 / 0.622 for the same training with the features zeroed. The
 plain model stays the default.
+
+Durations: the duration predictor overfits long before the decoder stops improving.
+Held-out duration loss is lowest near step 2k (0.135) and rises to 0.155 by step 100k
+(training loss 0.017), while held-out mel loss keeps improving to ~20k. The 100k model's
+durations slide frames between neighbouring tokens on new text, and a native listener
+heard dropped and doubled consonants: 어제부터 as "어에부터" (ㅈ 14 frames in the
+recording, 1 predicted, the next vowel 5 → 12), 애쓰는 것 as "애쓰느는 것". The `"ko"`
+checkpoint therefore keeps the 100k model for sound and pitch and takes durations from
+the 5k checkpoint, which the listener judged right, although the recognizers score it
+slightly worse (CER and PER tables above; they don't penalize the dropped and doubled
+consonants a listener hears). A checkpoint can carry a
+`duration_model`, which `NeuralTTS` uses for durations only. Tried and not adopted: a
+3-frame consonant minimum (still too short), retraining only the predictor on the frozen
+encoder (`tools/neural/train_duration.py`; it overfits the encoder's outputs), and a
+standalone duration model trained from scratch (`train_duration.py --full`; best
+held-out loss 0.127 and no squeezed consonants, plus `--closure-to-next` /
+`--closure-to-stop` target clean-ups for closures the aligner splits inconsistently; with
+those, 같았다 lost its ㅌ). The step-5k durations still sound slightly hurried in places
+(어제, 것 같).
 
 Speaking piano (`tools/eval_piano_ko.py`, 12 held-out KSS clips): Whisper still
 understands the time-aware fit at ~2,000 notes/s almost perfectly (CER 2.6%, 0.7% without

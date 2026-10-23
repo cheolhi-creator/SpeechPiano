@@ -45,7 +45,10 @@ ACOUSTIC_MODELS = {"base": ROOT / "data" / "checkpoints" / "acoustic_latest.pt",
                    # "bert" plus a fresh duration predictor fed by word features and its own
                    # phoneme embedding (train_prosody_bert.py --dur-from bert): held-out
                    # duration correlation 0.645 vs 0.602, mostly at pauses and phrase ends
-                   "bertdur": ROOT / "data" / "checkpoints" / "acoustic_bertdur_latest.pt"}
+                   "bertdur": ROOT / "data" / "checkpoints" / "acoustic_bertdur_latest.pt",
+                   # Korean (KSS): the 100k-step model with durations from its 5k-step checkpoint
+                   # (tools/neural/combine_duration_model.py)
+                   "ko": ROOT / "data" / "ko" / "checkpoints" / "acoustic_default.pt"}
 _BERT_FILES = ROOT / "data" / "bert" / "distilbert-base-uncased" / "model.safetensors"
 # Default: "bertdur" (BERT-informed timing and intonation, pitch stretched x1.8) when it and
 # DistilBERT are present, then "bert", then "pitchft", then "base".
@@ -182,6 +185,18 @@ class NeuralTTS:
             # it, so the planned speech matches the speaker's real tempo on held-out clips.
             self.learned_duration_scale = float(ck.get("duration_scale", 1.0))
             ck_ceiling = ck.get("pitch_ceiling")
+            # Optional separate model for durations: a checkpoint can carry an earlier,
+            # less overfit model whose duration predictor generalizes better than the final
+            # one's (the Korean voice: held-out duration loss is lowest near step 2k-5k and
+            # rises after, while sound quality keeps improving). Only its encoder and
+            # duration predictor are used.
+            dm = ck.get("duration_model")
+            if dm is not None:
+                self.duration_model = AcousticModel(AcousticConfig(**dm["config"]))
+                missing, _ = self.duration_model.load_state_dict(dm["model"], strict=False)
+                if any(k.startswith(("embed.", "encoder.", "duration_predictor.")) for k in missing):
+                    raise ValueError(f"duration model is missing weights: {missing[:5]}")
+                self.duration_model.to(self.device).eval()
         if stats is None:
             raise ValueError("stats are required when passing an acoustic model directly")
         self.acoustic = acoustic.to(self.device)
@@ -308,6 +323,9 @@ class NeuralTTS:
             feats = self._bert.token_features(symbols, words)
             bert = torch.from_numpy(feats)[None].to(self.device)
         pred_frames, pred_pitch = self.acoustic.predict_prosody(x, mask, bert, tokens)
+        if getattr(self, "duration_model", None) is not None:
+            xd, maskd = self.duration_model.encode(tokens, torch.tensor([len(symbols)], device=self.device))
+            pred_frames, _ = self.duration_model.predict_prosody(xd, maskd, None, tokens)
         if self.lang != "en" and "rules" in (durations, pitch):
             raise ValueError("rule-based durations/pitch are only available for English voices")
         rules = self._rule_tracks(phrases, speed) if "rules" in (durations, pitch) else None
