@@ -50,6 +50,7 @@ output is identical without it.
 from speechpiano.neural import NeuralTTS
 
 tts = NeuralTTS()                                   # 22.05 kHz, GPU if available
+male = NeuralTTS(voice="male")                      # the male voice (see "Male voice" below)
 tts.save("Hello world.", "hello.wav")               # learned durations and pitch
 tts.save("La la la.", "high.wav", pitch_shift=12)  # clean far above her range (default vocoder)
 NeuralTTS(vocoder="hifigan")                        # the original vocoder; pitch capped near 360 Hz
@@ -101,6 +102,50 @@ python tools/neural/train_acoustic.py --steps 100000 # ~16 h on a GTX 1080; resu
 Training writes checkpoints to `data/checkpoints/`, and every 5,000 steps it renders a
 sample sentence to `samples/neural/`. Keep `cudnn.benchmark` off: batch shapes vary,
 and re-tuning for every shape made training 9× slower.
+
+### Male voice
+
+`NeuralTTS(voice="male")` (CLI: `--neural --voice male`) speaks with the voice of John Van
+Stan, reader 9017 of NVIDIA's Hi-Fi TTS dataset (OpenSLR 109, CC BY 4.0: Bakhturina et al.,
+"Hi-Fi Multi-Speaker English TTS Dataset", 2021; LibriVox recordings). It uses 53 h of his
+clean subset, built with the same recipe and tools as the female voice (`SP_VOICE=hifi9017`):
+
+- **Data:** `tools/neural/hifitts_to_lj.py` converts his FLACs into the LJSpeech layout at
+  22.05 kHz. `tools/neural/refine_f0.py` re-estimates pitch, since YIN slipped an octave on
+  2–4% of his frames: it keeps YIN's voicing and takes the values from WORLD Harvest.
+- **Acoustic model:** 60k steps, started from the LJSpeech model with his own pitch statistics
+  (`train_acoustic.py --voice-stats`).
+- **Intonation:** BERT-fed, stretched ×2.08. Tempo correction ×1.10, his own duration caps,
+  and a 230 Hz pitch ceiling.
+- **Vocoder:** the envelope NSF vocoder, fine-tuned 30k steps on his audio.
+- **Tried and dropped:** a pitch fine-tune, which was worse at +12 semitones (he reaches 270 Hz
+  there, inside his own range), and a BERT-fed duration predictor (correlation 0.54 vs 0.57).
+
+| Male voice | Normal | SUS | LJ held-out |
+|---|---|---|---|
+| WER | 1.6% | 0.0% | 2.9% |
+| PER | 3.0% | 2.7% | 4.3% |
+
+At +12 semitones: WER 1.6/2.2%, PER 9.1/4.8%. His real held-out recordings score PER 3.5%.
+
+### Your own voice
+
+`tools/record/` is a local recording studio for building a voice from your own speech:
+
+```
+python tools/record/prompts.py --voice myvoice   # 1,100 sentences (~88 min), chosen for sound coverage
+python tools/record/server.py --voice myvoice    # http://127.0.0.1:8765 in Chrome/Edge
+python tools/record/export.py --voice myvoice    # confirmed / matching takes -> training layout
+```
+
+- **Record tab:** shows each sentence. Space starts and stops a take, the page moves on by
+  itself, and each take gets level and quality checks.
+- **Review tab:** lists every take. Whisper (CPU, in the background) transcribes it, and words
+  that differ from the script show in red. Each row has play/pause/stop and re-record, and
+  "confirmed" / "re-record" marks that you can change at any time.
+- **Batch mode:** records all the sentences marked for re-recording.
+
+The exported voice then trains with the male-voice recipe (`SP_VOICE=myvoice`).
 
 ## Piano
 

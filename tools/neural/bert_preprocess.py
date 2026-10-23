@@ -17,7 +17,8 @@ from speechpiano.neural.bert_features import BertEmbedder, token_items
 from speechpiano.neural.symbols import SYMBOLS, make_g2p
 from speechpiano.normalize import normalize
 
-OUT = ROOT / "data" / "features_bert"
+from lang import CORPUS, DATA  # noqa: E402
+OUT = DATA / "features_bert"
 
 
 def utterance_words(texts, g2p):
@@ -27,7 +28,7 @@ def utterance_words(texts, g2p):
 
 def load_texts():
     texts = {}
-    with open(ROOT / "data" / "ljspeech" / "LJSpeech-1.1" / "metadata.csv", encoding="utf-8") as f:
+    with open(CORPUS / "metadata.csv", encoding="utf-8") as f:
         for line in f:
             p = line.rstrip("\n").split("|")
             texts[p[0]] = p[2] or p[1]
@@ -35,9 +36,12 @@ def load_texts():
 
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--device", default="cpu", help="cuda only in an agreed GPU slot")
+    args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
-    import torch
-    emb = BertEmbedder(device="cuda" if torch.cuda.is_available() else "cpu")
+    emb = BertEmbedder(device=args.device)
     g2p = make_g2p(ROOT / "data" / "cmudict" / "cmudict.dict")
     words = utterance_words(load_texts(), g2p)
     ids = [m["id"] for m in load_manifest()["utterances"]]

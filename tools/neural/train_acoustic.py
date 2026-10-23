@@ -5,6 +5,9 @@ python tools/neural/train_acoustic.py --steps 100000          (resumes from late
 Fine-tuning on extra data, e.g. formant-preserving pitch-shifted copies
 (tools/neural/make_shifted.py), as a separate run that never touches the base model:
 python tools/neural/train_acoustic.py --run acoustic_pitchft --init data/checkpoints/acoustic_latest.pt --extra data/features_shifted --val-extra samples/shift_check --lr 1e-4 --steps 25000
+
+A new speaker, starting from the LJSpeech model (text side transfers, decoder adapts):
+SP_VOICE=hifi9017 python tools/neural/train_acoustic.py --init data/checkpoints/acoustic_latest.pt --voice-stats --steps 60000
 """
 from __future__ import annotations
 
@@ -23,7 +26,7 @@ from data import CHECKPOINTS, FEATURES, ROOT, load_utterances, make_batches, pad
 from speechpiano.neural.audio import interpolate_f0
 from speechpiano.neural.model import (AcousticConfig, AcousticModel, expand_token_values,
                                       lengths_to_mask, smooth_frames)
-from lang import SAMPLE_TEXT, SYMBOLS
+from lang import SAMPLE_TEXT, SAMPLES, SYMBOLS
 
 
 def prepare(utts, stats, train_predictors: bool = True):
@@ -98,7 +101,7 @@ def load_extra(folder: Path):
 
 def render_sample(model, stats, step, dev, run="acoustic", shifts=(0,)):
     from speechpiano.neural import NeuralTTS
-    out = ROOT / "samples" / "neural"
+    out = SAMPLES / "neural"
     out.mkdir(parents=True, exist_ok=True)
     tts = NeuralTTS(acoustic=model, stats=stats, device=dev, pitch_guard=None)
     prefix = "step" if run == "acoustic" else f"{run}_step"
@@ -118,6 +121,8 @@ def main():
     ap.add_argument("--extra", default=None, help="extra training data folder (make_shifted.py output)")
     ap.add_argument("--val-extra", default=None, help="extra validation folder, reported separately")
     ap.add_argument("--lr", type=float, default=None, help="constant learning rate (default: Noam schedule)")
+    ap.add_argument("--voice-stats", action="store_true",
+                    help="with --init from another speaker: normalize pitch with this voice's own statistics")
     args = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # cudnn.benchmark must stay off: batch shapes vary, and re-tuning every shape made
@@ -127,7 +132,7 @@ def main():
 
     utts, stats = load_utterances(with_durations=True)
     init = torch.load(args.init, map_location="cpu", weights_only=False) if args.init else None
-    if init is not None:
+    if init is not None and not args.voice_stats:
         stats = init["stats"]  # keep the pitch normalization the model was trained with
     prepare(utts, stats)
     train, val = split(utts)

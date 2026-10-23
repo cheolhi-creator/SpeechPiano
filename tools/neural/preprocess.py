@@ -1,6 +1,7 @@
-"""Extract training features from LJSpeech: tokens, log-mel, F0.
+"""Extract training features from LJSpeech (or a voice in the same layout): tokens, log-mel, F0.
 
 python tools/neural/preprocess.py --ljspeech data/ljspeech/LJSpeech-1.1 --out data/features
+SP_VOICE=hifi9017 python tools/neural/preprocess.py     # corpus and output folder from lang.py
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from lang import CORPUS, FEATURES, VOICE  # noqa: E402
 
 _G2P = None
 _ARGS = None
@@ -52,9 +54,9 @@ def process(item):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ljspeech", default=str(ROOT / "data/ljspeech/LJSpeech-1.1"))
+    ap.add_argument("--ljspeech", default=str(CORPUS), help="LJSpeech-layout folder: wavs/ + metadata.csv")
     ap.add_argument("--cmudict", default=str(ROOT / "data/cmudict/cmudict.dict"))
-    ap.add_argument("--out", default=str(ROOT / "data/features"))
+    ap.add_argument("--out", default=str(FEATURES))
     ap.add_argument("--workers", type=int, default=10)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--skip-missing", action="store_true", help="ignore clips whose wav is absent")
@@ -83,6 +85,8 @@ def main():
     lf0 = np.concatenate(voiced)
     stats = {"lf0_mean": float(lf0.mean()), "lf0_std": float(lf0.std()),
              "f0_median_hz": float(np.exp(np.median(lf0))), "oov_word_tokens": oov_words}
+    if VOICE != "lj":
+        stats["voice"] = VOICE  # NeuralTTS picks per-voice settings (duration caps) from this
     manifest.sort(key=lambda m: m["id"])
     (Path(args.out) / "manifest.json").write_text(json.dumps({"stats": stats, "utterances": manifest}))
     print(json.dumps(stats, indent=1))

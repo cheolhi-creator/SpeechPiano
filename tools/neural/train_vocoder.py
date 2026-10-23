@@ -40,7 +40,8 @@ from speechpiano.neural.gan import (MultiPeriodDiscriminator, MultiScaleDiscrimi
 from speechpiano.neural.nsf_vocoder import NSFHiFiGAN, apply_weight_norm
 from speechpiano.wav import write_wav
 
-WAVS = ROOT / "data" / "ljspeech" / "LJSpeech-1.1" / "wavs"
+from lang import CORPUS, SAMPLES  # noqa: E402
+WAVS = CORPUS / "wavs"
 PRETRAINED = ROOT / "data" / "hifigan" / "generator.ckpt"
 SAMPLE_ID = "LJ001-0124"  # reaches 400-430 Hz at 5.68-5.79 s
 SEGMENT_FRAMES, MARGIN = 32, 4  # 32-frame crops; 4 frames of context so edge mels are exact
@@ -198,7 +199,7 @@ def main():
     torch.backends.cudnn.benchmark = False
     ck_dir = Path(args.checkpoints)
     ck_dir.mkdir(parents=True, exist_ok=True)
-    samples = ROOT / "samples" / args.name
+    samples = SAMPLES / args.name
     samples.mkdir(parents=True, exist_ok=True)
 
     ids = [m["id"] for m in load_manifest()["utterances"] if (WAVS / f"{m['id']}.wav").exists()]

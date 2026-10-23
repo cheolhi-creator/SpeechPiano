@@ -20,7 +20,8 @@ from speechpiano.neural import ACOUSTIC_MODELS
 from speechpiano.neural.model import AcousticConfig, AcousticModel
 from train_acoustic import batch_tensors, prepare
 
-OUT = ROOT / "data" / "features_gta"
+from lang import DATA  # noqa: E402
+OUT = DATA / "features_gta"
 
 
 def main():

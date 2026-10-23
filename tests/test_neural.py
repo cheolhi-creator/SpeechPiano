@@ -67,6 +67,33 @@ class NeuralPartsTest(unittest.TestCase):
         plain.load_state_dict(folded)
         self.assertTrue(torch.allclose(conv(x), plain(x), atol=1e-5))
 
+    def test_voice_settings(self):
+        import math
+        import tempfile
+        from pathlib import Path
+        from speechpiano.neural import DEFAULT_PITCH_CEILING, DURATION_CAPS, VOICES, NeuralTTS
+        from speechpiano.neural.model import AcousticConfig, AcousticModel
+        from speechpiano.neural.nsf_vocoder import NSFHiFiGAN
+        from speechpiano.neural.symbols import SYMBOLS
+        self.assertEqual(set(VOICES), {"female", "male"})
+        with self.assertRaises(ValueError):
+            NeuralTTS(voice="robot")
+        acoustic = AcousticModel(AcousticConfig(n_symbols=len(SYMBOLS), d_model=32, ffn=64, enc_layers=1,
+                                                dec_layers=1, postnet_ch=32))
+        lj = {"lf0_mean": 5.34, "lf0_std": 0.26}
+        other = {"lf0_mean": 4.94, "lf0_std": 0.33, "voice": "hifi9017"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nsf.pt"
+            torch.save(NSFHiFiGAN().export_state(), path)
+            female = NeuralTTS(acoustic=acoustic, stats=lj, vocoder=path, device="cpu", cmudict=None)
+            male = NeuralTTS(acoustic=acoustic, stats=other, vocoder=path, device="cpu", cmudict=None)
+        # LJSpeech keeps its settings; another speaker gets mean + 1 sd and its own caps file.
+        self.assertEqual(female.pitch_ceiling, DEFAULT_PITCH_CEILING)
+        self.assertIs(female.duration_caps, DURATION_CAPS)
+        self.assertAlmostEqual(male.pitch_ceiling, math.exp(4.94 + 0.33))
+        if Path(__file__).resolve().parents[1].joinpath("speechpiano", "neural", "duration_caps_hifi9017.json").exists():
+            self.assertIsNot(male.duration_caps, DURATION_CAPS)
+
     def test_join_stops(self):
         from speechpiano.neural import join_stops
         syms = ["OW1", "L", "D", "sp", "D", "AH1", "K", "sp", "S", "IH1", "T", "sp", "K"]

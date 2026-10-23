@@ -60,6 +60,13 @@ VOCODERS = {"hifigan": DEFAULT_VOCODER, "nsf": DEFAULT_NSF_VOCODER,
 # F0, so it stays clean at any pitch, and on real recordings it matches HiFi-GAN
 # (WER 0.5%, PER 4.0% vs 4.3%). HiFi-GAN is the fallback.
 DEFAULT_VOCODER_NAME = "nsf_env" if VOCODERS["nsf_env"].exists() else "hifigan"
+# English voices for NeuralTTS(voice=...). "female": the LJSpeech reader (the defaults above).
+# "male": Hi-Fi TTS reader 9017, John Van Stan (NVIDIA Hi-Fi TTS, OpenSLR 109, CC BY 4.0;
+# LibriVox recordings), trained with SP_VOICE=hifi9017 (tools/neural/lang.py).
+MALE_CHECKPOINTS = ROOT / "data" / "voices" / "hifi9017" / "checkpoints"
+VOICES = {"female": {"checkpoint": DEFAULT_ACOUSTIC, "vocoder": DEFAULT_VOCODER_NAME},
+          "male": {"checkpoint": MALE_CHECKPOINTS / "acoustic_default.pt",
+                   "vocoder": MALE_CHECKPOINTS / "nsf_env_hifigan.pt"}}
 DEFAULT_CMUDICT = ROOT / "data" / "cmudict" / "cmudict.dict"
 
 __all__ = ["NeuralTTS", "Plan", "soft_limit_pitch"]
@@ -139,7 +146,7 @@ class NeuralTTS:
                  cmudict: str | Path | None = DEFAULT_CMUDICT, device: str | torch.device | None = None,
                  acoustic: AcousticModel | None = None, stats: dict | None = None,
                  pitch_guard: tuple[float, float] | None | str = "auto",
-                 pitch_ceiling: float | None = DEFAULT_PITCH_CEILING):
+                 pitch_ceiling: float | None = DEFAULT_PITCH_CEILING, voice: str | None = None):
         """checkpoint: "bertdur" (default when present), "bert", "pitchft", "base", or a
         checkpoint path.
         vocoder: "nsf_env" (default when present: NSF on the mel's envelope only), "nsf",
@@ -149,7 +156,19 @@ class NeuralTTS:
         DEFAULT_PITCH_GUARD for HiFi-GAN and nothing for the NSF vocoder.
         pitch_ceiling: Hz above which plan() softly compresses the planned contour (up to
         2 semitones of overshoot), before pitch_shift / pitch_range, so deliberate shifts
-        are kept. None disables it."""
+        are kept. None disables it. A voice trained for a speaker other than LJSpeech uses
+        its own ceiling (the checkpoint's "pitch_ceiling", else mean + 1 sd of its log F0,
+        which gives LJSpeech's 270 Hz) unless one is passed.
+        voice: "female" or "male" (see VOICES): that voice's checkpoint and vocoder, unless
+        checkpoint / vocoder are given explicitly."""
+        if voice is not None:
+            if voice not in VOICES:
+                raise ValueError(f"voice must be one of {sorted(VOICES)}, not {voice!r}")
+            if checkpoint == DEFAULT_ACOUSTIC:
+                checkpoint = VOICES[voice]["checkpoint"]
+            if vocoder == DEFAULT_VOCODER_NAME:
+                vocoder = VOICES[voice]["vocoder"]
+        ck_ceiling = None
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         if acoustic is None:
             checkpoint = ACOUSTIC_MODELS.get(str(checkpoint), checkpoint)
@@ -162,6 +181,7 @@ class NeuralTTS:
             # Speaking-rate correction stored the same way: learned lengths are multiplied by
             # it, so the planned speech matches the speaker's real tempo on held-out clips.
             self.learned_duration_scale = float(ck.get("duration_scale", 1.0))
+            ck_ceiling = ck.get("pitch_ceiling")
         if stats is None:
             raise ValueError("stats are required when passing an acoustic model directly")
         self.acoustic = acoustic.to(self.device)
@@ -181,6 +201,13 @@ class NeuralTTS:
             self.g2p = make_g2p(cmudict if cmudict and Path(cmudict).exists() else None)
             self.symbol_id = SYMBOL_ID
             self.duration_caps = DURATION_CAPS
+            speaker = stats.get("voice")  # set by preprocess.py for voices other than LJSpeech
+            if speaker:
+                caps = Path(__file__).with_name(f"duration_caps_{speaker}.json")
+                if caps.exists():
+                    self.duration_caps = json.loads(caps.read_text(encoding="utf-8"))["caps"]
+                if pitch_ceiling == DEFAULT_PITCH_CEILING:  # that ceiling is the LJSpeech speaker's
+                    pitch_ceiling = ck_ceiling or math.exp(stats["lf0_mean"] + stats["lf0_std"])
         path = VOCODERS.get(str(vocoder), vocoder)
         if not Path(path).exists():
             raise FileNotFoundError(f"vocoder checkpoint {path} not found"

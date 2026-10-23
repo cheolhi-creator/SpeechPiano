@@ -29,7 +29,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from data import FEATURES, ROOT, load_manifest, split  # noqa: E402
 
-WAVS = ROOT / "data" / "ljspeech" / "LJSpeech-1.1" / "wavs"
+from lang import CORPUS, DATA  # noqa: E402
+WAVS = CORPUS / "wavs"
 SR = 22050
 FRAME_PERIOD = 5.0  # ms, WORLD analysis
 
@@ -79,7 +80,7 @@ def main():
     ap.add_argument("--split", choices=["train", "val"], default="train")
     ap.add_argument("--limit", type=int, default=3000, help="number of source clips")
     ap.add_argument("--shifts", default="3,6,9,12", help="semitones, comma-separated")
-    ap.add_argument("--out", default=str(ROOT / "data" / "features_shifted"))
+    ap.add_argument("--out", default=str(DATA / "features_shifted"))
     ap.add_argument("--workers", type=int, default=6)
     args = ap.parse_args()
     shifts = [int(s) for s in args.shifts.split(",")]

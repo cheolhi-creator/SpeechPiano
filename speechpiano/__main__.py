@@ -21,6 +21,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cmudict", help="path to a CMUdict file to extend the lexicon")
     neural = ap.add_argument_group("neural backend")
     neural.add_argument("--neural", action="store_true", help="use the neural backend (needs PyTorch)")
+    neural.add_argument("--voice", choices=["female", "male"], default=None,
+                        help="neural voice (default: female, the LJSpeech reader)")
     neural.add_argument("--durations", choices=["learned", "rules"], default="learned")
     neural.add_argument("--intonation", choices=["learned", "rules"], default="learned")
     neural.add_argument("--pitch-shift", type=float, default=0.0, help="semitones")
@@ -51,7 +53,7 @@ def _neural(ap, args, text: str) -> int:
     if args.arpabet:
         ap.error("--arpabet is only supported by the formant backend")
     from .neural import NeuralTTS
-    tts = NeuralTTS()
+    tts = NeuralTTS(voice=args.voice)
     plan = tts.plan(text, durations=args.durations, pitch=args.intonation, speed=args.rate,
                     pitch_shift=args.pitch_shift, pitch_range=args.pitch_range)
     if args.phonemes:

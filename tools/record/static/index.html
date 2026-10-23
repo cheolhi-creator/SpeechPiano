@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice Recording Studio</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #5d6677; --line: #dde1e8;
+  --accent: #2f6fde; --accent-text: #ffffff; --bad: #c62828; --bad-bg: #fdeaea; --good: #2e7d32;
+  --good-bg: #e7f4e8; --warn: #a15c00; --warn-bg: #fff3e0; --rec: #d32f2f; --chip: #eef1f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171c; --panel: #1d2128; --text: #e6e9ef; --muted: #9aa3b2; --line: #2e343e;
+    --accent: #5b8ff0; --accent-text: #0e1116; --bad: #ff6b6b; --bad-bg: #3a1f22; --good: #66bb6a;
+    --good-bg: #1d3220; --warn: #ffb74d; --warn-bg: #3a2c17; --rec: #ff5252; --chip: #262b33;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; align-items: center; gap: 16px; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }
+header h1 { font-size: 17px; margin: 0; }
+.tabs { display: flex; gap: 4px; }
+.tabs button { border: 1px solid var(--line); background: var(--chip); color: var(--text); padding: 6px 14px; border-radius: 8px; cursor: pointer; font: inherit; }
+.tabs button.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.stats { color: var(--muted); font-size: 13px; margin-left: auto; }
+main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 60px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+button.btn { border: 1px solid var(--line); background: var(--chip); color: var(--text); padding: 7px 14px; border-radius: 8px; cursor: pointer; font: inherit; }
+button.btn:hover { border-color: var(--accent); }
+button.btn.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+button.btn.rec { background: var(--rec); color: #fff; border-color: var(--rec); }
+button.btn:disabled { opacity: .45; cursor: default; }
+select, input[type=search] { font: inherit; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+/* Record view */
+.modebar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+.sentence { font-size: clamp(22px, 3.2vw, 32px); line-height: 1.35; margin: 18px 0 10px; min-height: 2.8em; }
+.meta { color: var(--muted); font-size: 13px; }
+.controls { display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0; align-items: center; }
+.meter { height: 10px; background: var(--chip); border-radius: 5px; overflow: hidden; margin: 6px 0 2px; }
+.meter > div { height: 100%; width: 0; background: var(--good); transition: width .05s; }
+.meter.hot > div { background: var(--bad); }
+.recdot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--rec); margin-right: 6px; animation: blink 1s infinite; }
+@keyframes blink { 50% { opacity: .2; } }
+.result { margin-top: 14px; padding: 12px 14px; border-radius: 10px; background: var(--chip); }
+.keys { color: var(--muted); font-size: 12px; margin-top: 14px; }
+kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; font: 12px ui-monospace, monospace; background: var(--panel); }
+/* Review view */
+.filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.chip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 999px; padding: 4px 12px; cursor: pointer; font: inherit; font-size: 13px; }
+.chip.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.row { display: grid; grid-template-columns: 52px 1fr auto; gap: 12px; padding: 12px 4px; border-bottom: 1px solid var(--line); align-items: start; }
+.row:last-child { border-bottom: 0; }
+.rid { color: var(--muted); font: 13px ui-monospace, monospace; padding-top: 3px; }
+.line1 { font-size: 16px; }
+.line2 { color: var(--muted); font-size: 14px; margin-top: 3px; }
+.bad { color: var(--bad); background: var(--bad-bg); border-radius: 3px; padding: 0 2px; font-weight: 600; }
+.warn { color: var(--warn); background: var(--warn-bg); border-radius: 6px; font-size: 12px; padding: 1px 7px; margin: 4px 4px 0 0; display: inline-block; }
+.badge { font-size: 12px; border-radius: 6px; padding: 1px 7px; margin-left: 6px; white-space: nowrap; }
+.badge.ok { color: var(--good); background: var(--good-bg); }
+.badge.no { color: var(--bad); background: var(--bad-bg); }
+.badge.wait { color: var(--muted); background: var(--chip); }
+.acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; max-width: 420px; }
+.acts .btn { padding: 5px 10px; font-size: 13px; }
+.mark-on-confirmed { background: var(--good) !important; color: #fff !important; border-color: var(--good) !important; }
+.mark-on-rerecord { background: var(--bad) !important; color: #fff !important; border-color: var(--bad) !important; }
+.empty { color: var(--muted); padding: 30px; text-align: center; }
+.hidden { display: none !important; }
+@media (max-width: 720px) { .row { grid-template-columns: 1fr; } .acts { justify-content: flex-start; } .rid { padding: 0; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Voice Recording Studio</h1>
+  <div class="tabs"><button id="tabRec" class="on">Record</button><button id="tabRev">Review</button></div>
+  <div class="stats" id="stats">loading…</div>
+</header>
+<main>
+  <!-- ===================== Record ===================== -->
+  <section id="viewRec" class="panel">
+    <div class="modebar">
+      <label>Record:
+        <select id="mode">
+          <option value="unrecorded">Sentences not yet recorded</option>
+          <option value="rerecord">Batch: sentences marked re-record</option>
+          <option value="all">All sentences in order</option>
+        </select>
+      </label>
+      <span class="meta" id="queueInfo"></span>
+    </div>
+    <div class="meta" id="curId"></div>
+    <div class="sentence" id="curText"></div>
+    <div class="meter" id="meter"><div></div></div>
+    <div class="meta" id="recStatus">Press <kbd>Space</kbd> or the button to start recording. Wait a moment, read the sentence, wait a moment, then stop.</div>
+    <div class="controls">
+      <button class="btn rec" id="btnRec">● Record</button>
+      <button class="btn" id="btnPlayCur" disabled>▶ Play take</button>
+      <button class="btn" id="btnPrev">← Back</button>
+      <button class="btn" id="btnNext">Skip →</button>
+      <label class="meta"><input type="checkbox" id="autoNext" checked> go to the next sentence after each take</label>
+    </div>
+    <div class="result hidden" id="curResult"></div>
+    <div class="keys"><kbd>Space</kbd> record / stop · <kbd>P</kbd> play take · <kbd>R</kbd> re-record this sentence · <kbd>←</kbd> <kbd>→</kbd> back / skip · <kbd>C</kbd> confirm · <kbd>X</kbd> mark re-record</div>
+  </section>
+
+  <!-- ===================== Review ===================== -->
+  <section id="viewRev" class="panel hidden">
+    <div class="filters" id="filters"></div>
+    <div class="filters">
+      <input type="search" id="search" placeholder="Search sentence or id…" size="28">
+      <button class="btn" id="btnBatch">Record all marked re-record (<span id="nRe">0</span>)</button>
+      <span class="meta" id="playerInfo"></span>
+    </div>
+    <div id="list"></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------- state
+let items = [], byId = {}, asrQueue = 0;
+let view = "rec", filter = "recorded", search = "";
+let order = [], pos = 0;           // record view queue
+let lastTakeUrl = null, lastJson = "";
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+
+async function load() {
+  const r = await fetch("/api/state");
+  const s = await r.json();
+  const text = JSON.stringify(s.items);
+  const changed = text !== lastJson; lastJson = text;
+  items = s.items; asrQueue = s.queue;
+  byId = Object.fromEntries(items.map((it) => [it.id, it]));
+  renderStats();
+  if (!changed) return;   // re-render only when something changed (keeps scroll and focus)
+  if (view === "rev") renderList(); else renderCurrentResult();
+}
+setInterval(() => { if (!recorder.active) load(); }, 3000);
+
+function status(it) {
+  if (!it.recorded) return "none";
+  if (it.asr === "pending") return "pending";
+  if (it.asr === "error") return "error";
+  return it.diff && it.diff.match ? "match" : "mismatch";
+}
+function renderStats() {
+  const rec = items.filter((i) => i.recorded);
+  const mins = rec.reduce((a, i) => a + ((i.quality && i.quality.seconds) || 0), 0) / 60;
+  const n = (f) => items.filter(f).length;
+  $("stats").textContent = `${rec.length}/${items.length} recorded · ${mins.toFixed(1)} min · ` +
+    `${n((i) => status(i) === "mismatch")} mismatched · ${n((i) => i.mark === "rerecord")} to re-record · ` +
+    `${n((i) => i.mark === "confirmed")} confirmed` + (asrQueue ? ` · checking ${asrQueue}…` : "");
+  $("nRe").textContent = n((i) => i.mark === "rerecord");
+}
+
+// ---------------------------------------------------------------- recorder
+const recorder = {
+  ctx: null, stream: null, node: null, chunks: [], active: false, peak: 0,
+  async init() {
+    if (this.ctx) return;
+    this.stream = await navigator.mediaDevices.getUserMedia({audio: {
+      channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
+    this.ctx = new AudioContext();
+    const code = `class Cap extends AudioWorkletProcessor {
+      process(inputs) { const ch = inputs[0][0]; if (ch) this.port.postMessage(ch.slice(0)); return true; } }
+      registerProcessor("cap", Cap);`;
+    await this.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code], {type: "application/javascript"})));
+    const src = this.ctx.createMediaStreamSource(this.stream);
+    this.node = new AudioWorkletNode(this.ctx, "cap");
+    this.node.port.onmessage = (e) => {
+      const buf = e.data;
+      let p = 0; for (let i = 0; i < buf.length; i++) p = Math.max(p, Math.abs(buf[i]));
+      this.peak = Math.max(p, this.peak * 0.92);
+      meter(this.peak);
+      if (this.active) this.chunks.push(buf);
+    };
+    src.connect(this.node);
+  },
+  async start() { await this.init(); await this.ctx.resume(); this.chunks = []; this.active = true; },
+  stop() {
+    this.active = false;
+    const n = this.chunks.reduce((a, c) => a + c.length, 0);
+    const pcm = new Float32Array(n); let o = 0;
+    for (const c of this.chunks) { pcm.set(c, o); o += c.length; }
+    return wavBlob(pcm, this.ctx.sampleRate);
+  },
+};
+function wavBlob(pcm, sr) {
+  const buf = new ArrayBuffer(44 + pcm.length * 2), v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + pcm.length * 2, true); str(8, "WAVE"); str(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+  v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, "data");
+  v.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, pcm[i])) * 32767, true);
+  return new Blob([buf], {type: "audio/wav"});
+}
+function meter(p) {
+  const m = $("meter"); m.firstElementChild.style.width = Math.min(100, p * 100) + "%";
+  m.classList.toggle("hot", p > 0.95);
+}
+async function upload(id, blob) {
+  const r = await fetch(`/api/upload?id=${encodeURIComponent(id)}`, {method: "POST", body: blob});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+async function setMark(id, mark) {
+  await fetch(`/api/mark?id=${encodeURIComponent(id)}`, {method: "POST", body: JSON.stringify({mark})});
+  if (byId[id]) byId[id].mark = mark;
+  renderStats(); if (view === "rev") renderList(); else renderCurrentResult();
+}
+
+// ---------------------------------------------------------------- player (one shared audio element)
+const player = new Audio();
+let playingId = null;
+player.onended = () => { playingId = null; refreshPlayButtons(); };
+player.onpause = refreshPlayButtons; player.onplay = refreshPlayButtons;
+function playToggle(id) {
+  if (playingId === id && !player.paused) { player.pause(); return; }
+  if (playingId !== id) { player.src = `/audio/${id}.wav?t=${Date.now()}`; playingId = id; }
+  player.play();
+}
+function stopPlay() { player.pause(); player.currentTime = 0; playingId = null; refreshPlayButtons(); }
+function refreshPlayButtons() {
+  document.querySelectorAll("[data-play]").forEach((b) => {
+    b.textContent = (b.dataset.play === playingId && !player.paused) ? "❚❚ Pause" : "▶ Play";
+  });
+  $("playerInfo").textContent = playingId ? `playing ${playingId}` : "";
+}
+
+// ---------------------------------------------------------------- diff rendering
+function marked(tokens) { return tokens.map(([w, bad]) => bad ? `<span class="bad">${esc(w)}</span>` : esc(w)).join(" "); }
+function resultHtml(it) {
+  const st = status(it);
+  let head = "";
+  if (st === "pending") head = `<span class="badge wait">checking…</span>`;
+  else if (st === "match") head = `<span class="badge ok">✓ matches the script</span>`;
+  else if (st === "mismatch") head = `<span class="badge no">${it.diff.errors} word${it.diff.errors > 1 ? "s" : ""} differ</span>`;
+  else if (st === "error") head = `<span class="badge no">recognition failed</span>`;
+  const script = it.diff ? marked(it.diff.script) : esc(it.text);
+  const heard = it.diff ? marked(it.diff.heard) : (it.heard ? esc(it.heard) : "");
+  const warns = (it.quality && it.quality.warnings || []).map((w) => `<span class="warn">${esc(w)}</span>`).join("");
+  return {head, script, heard, warns};
+}
+
+// ---------------------------------------------------------------- record view
+function buildOrder() {
+  const mode = $("mode").value;
+  const keep = mode === "unrecorded" ? (i) => !i.recorded : mode === "rerecord" ? (i) => i.mark === "rerecord" : () => true;
+  order = items.filter(keep).map((i) => i.id);
+  pos = 0;
+  showCurrent();
+}
+function currentId() { return order[pos]; }
+function showCurrent() {
+  const id = currentId();
+  $("queueInfo").textContent = order.length ? `${pos + 1} of ${order.length} in this list` : "";
+  if (!id) {
+    $("curId").textContent = ""; $("curText").textContent = order.length === 0 ? "Nothing left in this list. 🎉" : "";
+    $("btnRec").disabled = true; $("curResult").classList.add("hidden"); return;
+  }
+  $("btnRec").disabled = false;
+  $("curId").textContent = `Sentence ${id}` + (byId[id].recorded ? ` · recorded ${byId[id].takes || 1}×` : "");
+  $("curText").textContent = byId[id].text;
+  $("btnPlayCur").disabled = !byId[id].recorded;
+  renderCurrentResult();
+}
+function renderCurrentResult() {
+  const id = currentId(); const box = $("curResult");
+  if (!id || !byId[id] || !byId[id].recorded) { box.classList.add("hidden"); return; }
+  const it = byId[id], r = resultHtml(it);
+  box.classList.remove("hidden");
+  box.innerHTML = `<div>${r.head} <span class="meta">${(it.quality || {}).seconds || ""} s</span></div>
+    <div class="line1" style="margin-top:6px">${r.script}</div>
+    <div class="line2">heard: ${r.heard || "…"}</div>${r.warns ? "<div>" + r.warns + "</div>" : ""}
+    <div style="margin-top:8px" class="acts" style="justify-content:flex-start">
+      <button class="btn ${it.mark === "confirmed" ? "mark-on-confirmed" : ""}" onclick="setMark('${id}', byId['${id}'].mark === 'confirmed' ? null : 'confirmed')">✓ Confirmed</button>
+      <button class="btn ${it.mark === "rerecord" ? "mark-on-rerecord" : ""}" onclick="setMark('${id}', byId['${id}'].mark === 'rerecord' ? null : 'rerecord')">↻ Re-record later</button></div>`;
+}
+async function toggleRecord() {
+  const id = currentId(); if (!id) return;
+  if (!recorder.active) {
+    try { await recorder.start(); } catch (e) { $("recStatus").textContent = "Microphone not available: " + e.message; return; }
+    stopPlay();
+    $("btnRec").textContent = "■ Stop"; $("btnRec").classList.add("primary");
+    $("recStatus").innerHTML = `<span class="recdot"></span>Recording sentence ${id}… press Space to stop.`;
+    return;
+  }
+  const blob = recorder.stop();
+  $("btnRec").textContent = "● Record"; $("btnRec").classList.remove("primary");
+  $("recStatus").textContent = "Saving…";
+  try {
+    const res = await upload(id, blob);
+    lastTakeUrl = URL.createObjectURL(blob);
+    Object.assign(byId[id], {recorded: "now", quality: res.quality, asr: "pending", mark: null, diff: null, heard: null,
+                             takes: (byId[id].takes || 0) + 1});
+    const w = res.quality.warnings;
+    $("recStatus").textContent = `Saved ${res.quality.seconds} s` + (w.length ? ` — ${w.join("; ")}` : "") + ". Checking with speech recognition in the background.";
+    renderStats();
+    const mode = $("mode").value;
+    if ($("autoNext").checked) {
+      if (mode === "all") pos = Math.min(order.length, pos + 1);
+      else { order.splice(pos, 1); }   // done: leaves the "not recorded" / "re-record" list
+      showCurrent();
+    } else showCurrent();
+  } catch (e) { $("recStatus").textContent = "Upload failed: " + e.message; }
+}
+$("btnRec").onclick = toggleRecord;
+$("btnPlayCur").onclick = () => { const id = currentId(); if (id) playToggle(id); };
+$("btnNext").onclick = () => { pos = Math.min(order.length - 1, pos + 1); showCurrent(); };
+$("btnPrev").onclick = () => { pos = Math.max(0, pos - 1); showCurrent(); };
+$("mode").onchange = buildOrder;
+document.addEventListener("keydown", (e) => {
+  if (view !== "rec" || e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  const id = currentId();
+  if (e.code === "Space") { e.preventDefault(); toggleRecord(); }
+  else if (e.key === "p" || e.key === "P") { if (id && byId[id].recorded) playToggle(id); }
+  else if (e.key === "r" || e.key === "R") { if (!recorder.active) { $("autoNext").checked = false; toggleRecord(); } }
+  else if (e.key === "ArrowRight" && !recorder.active) $("btnNext").click();
+  else if (e.key === "ArrowLeft" && !recorder.active) $("btnPrev").click();
+  else if ((e.key === "c" || e.key === "C") && id) setMark(id, byId[id].mark === "confirmed" ? null : "confirmed");
+  else if ((e.key === "x" || e.key === "X") && id) setMark(id, byId[id].mark === "rerecord" ? null : "rerecord");
+});
+
+// ---------------------------------------------------------------- review view
+const FILTERS = [
+  ["recorded", "All recorded", (i) => !!i.recorded],
+  ["mismatch", "Mismatched (red)", (i) => status(i) === "mismatch"],
+  ["warn", "Quality warnings", (i) => i.recorded && i.quality && i.quality.warnings.length],
+  ["unmarked", "Not yet marked", (i) => i.recorded && !i.mark],
+  ["rerecord", "Marked re-record", (i) => i.mark === "rerecord"],
+  ["confirmed", "Confirmed", (i) => i.mark === "confirmed"],
+  ["none", "Not recorded", (i) => !i.recorded],
+  ["all", "Everything", () => true],
+];
+function renderFilters() {
+  $("filters").innerHTML = FILTERS.map(([k, label, f]) =>
+    `<button class="chip ${filter === k ? "on" : ""}" data-f="${k}">${label} (${items.filter(f).length})</button>`).join("");
+  document.querySelectorAll("[data-f]").forEach((b) => b.onclick = () => { filter = b.dataset.f; renderList(); });
+}
+let inlineRec = null;   // id being re-recorded from the list
+function rowHtml(it) {
+  const r = resultHtml(it), id = it.id;
+  const recBtn = inlineRec === id ? `<button class="btn rec" onclick="inlineToggle('${id}')">■ Stop</button>`
+                                  : `<button class="btn" onclick="inlineToggle('${id}')">● ${it.recorded ? "Re-record" : "Record"}</button>`;
+  const playBtns = it.recorded ? `<button class="btn" data-play="${id}" onclick="playToggle('${id}')">▶ Play</button>
+      <button class="btn" onclick="stopPlay()">■ Stop</button>` : "";
+  const marks = it.recorded ? `<button class="btn ${it.mark === "confirmed" ? "mark-on-confirmed" : ""}" onclick="setMark('${id}', byId['${id}'].mark === 'confirmed' ? null : 'confirmed')">✓ Confirmed</button>
+      <button class="btn ${it.mark === "rerecord" ? "mark-on-rerecord" : ""}" onclick="setMark('${id}', byId['${id}'].mark === 'rerecord' ? null : 'rerecord')">↻ Re-record</button>` : "";
+  return `<div class="row" id="row-${id}">
+    <div class="rid">${id}</div>
+    <div><div class="line1">${r.script}${r.head}</div>
+      ${it.recorded ? `<div class="line2">heard: ${r.heard || "…"} <span class="meta">· ${(it.quality || {}).seconds || ""} s${it.takes > 1 ? " · take " + it.takes : ""}</span></div>` : ""}
+      ${r.warns ? "<div>" + r.warns + "</div>" : ""}</div>
+    <div class="acts">${playBtns}${recBtn}${marks}</div></div>`;
+}
+function renderList() {
+  renderFilters();
+  const f = FILTERS.find((x) => x[0] === filter)[2];
+  const q = search.toLowerCase();
+  const rows = items.filter(f).filter((i) => !q || i.id.includes(q) || i.text.toLowerCase().includes(q));
+  $("list").innerHTML = rows.length ? rows.slice(0, 400).map(rowHtml).join("") +
+    (rows.length > 400 ? `<div class="empty">Showing the first 400 of ${rows.length}; narrow the filter or search.</div>` : "")
+    : `<div class="empty">Nothing here.</div>`;
+  refreshPlayButtons();
+}
+async function inlineToggle(id) {
+  if (inlineRec && inlineRec !== id) return;
+  if (!inlineRec) {
+    try { await recorder.start(); } catch (e) { alert("Microphone not available: " + e.message); return; }
+    stopPlay(); inlineRec = id; document.getElementById(`row-${id}`).outerHTML = rowHtml(byId[id]); return;
+  }
+  const blob = recorder.stop(); inlineRec = null;
+  try {
+    const res = await upload(id, blob);
+    Object.assign(byId[id], {recorded: "now", quality: res.quality, asr: "pending", mark: null, diff: null, heard: null,
+                             takes: (byId[id].takes || 0) + 1});
+  } catch (e) { alert("Upload failed: " + e.message); }
+  renderStats(); renderList();
+}
+$("search").oninput = (e) => { search = e.target.value; renderList(); };
+$("btnBatch").onclick = () => { switchView("rec"); $("mode").value = "rerecord"; buildOrder(); };
+
+// ---------------------------------------------------------------- tabs
+function switchView(v) {
+  if (recorder.active) return;
+  view = v;
+  $("viewRec").classList.toggle("hidden", v !== "rec"); $("viewRev").classList.toggle("hidden", v !== "rev");
+  $("tabRec").classList.toggle("on", v === "rec"); $("tabRev").classList.toggle("on", v === "rev");
+  if (v === "rev") renderList(); else showCurrent();
+}
+$("tabRec").onclick = () => { switchView("rec"); buildOrder(); };
+$("tabRev").onclick = () => switchView("rev");
+load().then(buildOrder);
+</script>
+</body>
+</html>

@@ -65,9 +65,12 @@ def mel_spectrogram(audio: torch.Tensor) -> torch.Tensor:
 
 
 def yin_f0(audio: np.ndarray, sr: int = SAMPLE_RATE, hop: int = HOP, fmin: float = 65.0,
-           fmax: float = 600.0, threshold: float = 0.15, win: int = 1024) -> np.ndarray:
+           fmax: float = 600.0, threshold: float = 0.15, win: int = 1024,
+           voicing_threshold: float = 0.25) -> np.ndarray:
     """YIN pitch tracker (de Cheveigné & Kawahara 2002). Returns F0 in Hz per frame,
-    0 for unvoiced frames. Frames are centered like the mel spectrogram's."""
+    0 for unvoiced frames. Frames are centered like the mel spectrogram's.
+    voicing_threshold: a frame is voiced when its normalized difference at the chosen lag
+    is below this (breathier voices need a higher value)."""
     x = np.pad(audio.astype(np.float64), (win // 2, win // 2), mode="reflect")
     n_frames = 1 + (len(x) - win) // hop
     idx = np.arange(win)[None, :] + hop * np.arange(n_frames)[:, None]
@@ -112,7 +115,7 @@ def yin_f0(audio: np.ndarray, sr: int = SAMPLE_RATE, hop: int = HOP, fmin: float
     lag = b + np.clip(shift, -1, 1)
 
     rms = np.sqrt(np.mean(frames ** 2, axis=1))
-    voiced = (val < 0.25) & (rms > 0.02 * rms.max())
+    voiced = (val < voicing_threshold) & (rms > 0.02 * rms.max())
     f0[voiced] = sr / lag[voiced]
     return _median_filter_voiced(f0, 3)
 

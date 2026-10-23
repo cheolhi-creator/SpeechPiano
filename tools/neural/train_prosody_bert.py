@@ -28,12 +28,14 @@ from speechpiano.neural.model import AcousticConfig, AcousticModel, lengths_to_m
 from speechpiano.neural.symbols import SYMBOLS, make_g2p
 from train_acoustic import prepare
 
-BERT_FEATURES = ROOT / "data" / "features_bert"
+from lang import DATA, LANG  # noqa: E402
+from lang import SYMBOLS as LANG_SYMBOLS  # noqa: E402  (the voice's symbol table)
+BERT_FEATURES = DATA / "features_bert"
 
 
 def attach_bert(utts, words):
     for u in utts:
-        syms = [SYMBOLS[t] for t in u["tokens"]]
+        syms = [LANG_SYMBOLS[t] for t in u["tokens"]]
         _, index = token_items(syms, words[u["id"]])
         u["bert"] = expand(np.load(BERT_FEATURES / f"{u['id']}.npy").astype(np.float32), index)
 
@@ -129,9 +131,8 @@ def main():
         # after the step-0 baseline below, so that row shows the starting model.)
         fresh_dur = AcousticModel(config).duration_predictor.state_dict()
         trainable_prefixes = ("dur_token_embed", "dur_bert_proj", "duration_predictor")
-    elif args.pitch_from == "bert":  # fresh pitch predictor: don't inherit the encoder-fed one
-        fresh = AcousticModel(config).pitch_predictor
-        model.pitch_predictor.load_state_dict(fresh.state_dict())
+    elif args.pitch_from == "bert":  # fresh pitch predictor: don't inherit the starting one
+        fresh_pitch = AcousticModel(config).pitch_predictor.state_dict()  # applied after the baseline
         trainable_prefixes = ("pitch_token_embed", "pitch_bert_proj", "pitch_predictor")  # durations unchanged
     else:
         trainable_prefixes = ("bert_proj", "duration_predictor", "pitch_predictor")
@@ -144,17 +145,27 @@ def main():
 
     utts, _ = load_utterances(with_durations=True)
     prepare(utts, stats)
-    words = utterance_words(load_texts(), make_g2p(ROOT / "data" / "cmudict" / "cmudict.dict"))
+    if LANG == "ko":
+        from bert_preprocess_ko import korean_words
+        words = korean_words()
+    else:
+        words = utterance_words(load_texts(), make_g2p(ROOT / "data" / "cmudict" / "cmudict.dict"))
     attach_bert(utts, words)
     train, val = split(utts)
     model.eval()  # dropout off for frozen parts; predictors are switched to train below
+    start_pitch_from = ck["config"].get("pitch_from", "encoder")
     if args.dur_from == "bert":
         config.dur_from = "encoder"  # baseline through the starting model's encoder-fed predictor
+    elif args.pitch_from == "bert":
+        config.pitch_from = start_pitch_from  # likewise for a fresh BERT-fed pitch predictor
     base = validate(model, val, dev, use_bert)
     print(f"step 0 (= starting model)  {fmt(base)}", flush=True)
     if args.dur_from == "bert":
         config.dur_from = "bert"
         model.duration_predictor.load_state_dict(fresh_dur)
+    elif args.pitch_from == "bert":
+        config.pitch_from = "bert"
+        model.pitch_predictor.load_state_dict(fresh_pitch)
 
     opt = torch.optim.Adam(trainable, lr=args.lr)
     best, step, t0 = None, 0, time.time()
@@ -182,7 +193,8 @@ def main():
                     best = (score, step, m)
                     torch.save({"model": model.state_dict(), "config": config.__dict__, "stats": stats,
                                 "step": step, "init": str(args.init), "bert_features": use_bert,
-                                "val": m, "val_baseline": base, "pitch_scale": ck.get("pitch_scale", 1.0)},
+                                "val": m, "val_baseline": base, "pitch_scale": ck.get("pitch_scale", 1.0),
+                                "duration_scale": ck.get("duration_scale", 1.0)},
                                CHECKPOINTS / f"{args.out}_latest.pt")
             if step >= args.steps:
                 break

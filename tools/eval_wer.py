@@ -102,6 +102,9 @@ def main():
     ap.add_argument("--pitch-shift", type=float, default=0.0, help="semitones (neural backend)")
     ap.add_argument("--name", default=None, help="output folder name under samples/wer/")
     ap.add_argument("--model", default="medium.en")
+    ap.add_argument("--device", default="cpu",
+                    help="where the neural voice renders (cpu keeps the GPU free; an empty "
+                         "CUDA_VISIBLE_DEVICES does not hide it on this machine)")
     args = ap.parse_args()
 
     name = args.name or (args.backend if args.backend != "neural" else f"neural_{args.durations}_{args.pitch}")
@@ -123,7 +126,8 @@ def main():
         render = lambda text, path: tts.save(text, path)  # noqa: E731
     elif args.backend == "neural":
         from speechpiano.neural import NeuralTTS
-        tts = NeuralTTS(**({"checkpoint": args.checkpoint} if args.checkpoint else {}), vocoder=args.vocoder)
+        tts = NeuralTTS(**({"checkpoint": args.checkpoint} if args.checkpoint else {}), vocoder=args.vocoder,
+                        device=args.device)
         render = lambda text, path: tts.save(text, path, durations=args.durations, pitch=args.pitch,  # noqa: E731
                                              pitch_shift=args.pitch_shift)
     files = {}
