@@ -94,6 +94,21 @@ class NeuralPartsTest(unittest.TestCase):
         if Path(__file__).resolve().parents[1].joinpath("speechpiano", "neural", "duration_caps_hifi9017.json").exists():
             self.assertIsNot(male.duration_caps, DURATION_CAPS)
 
+    def test_smooth_loudness(self):
+        from speechpiano.neural import smooth_loudness
+        syms = ["HH", "AH1", "L", "OW1", "W", "ER1", "L", "D", "IY1", "AA1"]
+        frames = np.array([3, 6, 2, 6, 3, 6, 2, 2, 6, 6])
+        level = np.zeros(frames.sum(), np.float32)
+        b = np.concatenate([[0], np.cumsum(frames)])
+        level[b[5]:b[6]] = 1.0  # one vowel (ER1) 8.7 dB louder than the rest
+        mel = torch.from_numpy(np.tile(level, (80, 1)))[None]
+        def peaks(m):
+            lv = 0.5 * torch.logsumexp(2 * m[0], dim=0).numpy()
+            return [lv[b[i]:b[i + 1]].max() for i in (1, 3, 5, 8, 9)]
+        before, after = peaks(mel), peaks(smooth_loudness(mel, syms, frames, 0.5))
+        self.assertLess(after[2] - after[0], before[2] - before[0])  # the loud vowel moved toward its neighbours
+        self.assertTrue(torch.equal(smooth_loudness(mel, syms, frames, 0.0), mel))  # 0 = off
+
     def test_join_stops(self):
         from speechpiano.neural import join_stops
         syms = ["OW1", "L", "D", "sp", "D", "AH1", "K", "sp", "S", "IH1", "T", "sp", "K"]

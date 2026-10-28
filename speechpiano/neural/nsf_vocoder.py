@@ -142,16 +142,20 @@ class NSFHiFiGAN(HiFiGAN):
 
     envelope=True: the mel is first reduced to its spectral envelope
     (``smooth_mel_envelope``), so all pitch information has to come from the F0 source;
-    harmonic detail in the mel, right or wrong, is ignored."""
+    harmonic detail in the mel, right or wrong, is ignored.
+    n_harmonics=0: no harmonic source at all, i.e. plain HiFi-GAN trained with this code
+    (F0 is accepted and ignored). With an over-smoothed acoustic model the source makes
+    fricatives buzz (male voice: periodicity 0.44 vs 0.23-0.33 in his recordings); without
+    it they stay noise-like."""
 
     def __init__(self, n_harmonics: int = 8, envelope: bool = False, **kwargs):
         super().__init__(**kwargs)
         self.envelope = envelope
         self.config = {"n_harmonics": n_harmonics, "envelope": envelope, **kwargs}
-        self.source = HarmonicSource(self.hop, n_harmonics=n_harmonics)
+        self.source = HarmonicSource(self.hop, n_harmonics=n_harmonics) if n_harmonics else None
         self.noise_convs = nn.ModuleList()
         up_factors = kwargs.get("up_factors", (8, 8, 2, 2))
-        for i, up in enumerate(self.ups):
+        for i, up in enumerate(self.ups if n_harmonics else []):
             ch = up.conv.out_channels
             stride = int(np.prod(up_factors[i + 1:]))  # source rate -> this stage's rate
             if stride > 1:
@@ -175,11 +179,12 @@ class NSFHiFiGAN(HiFiGAN):
         if p:
             mel = F.pad(mel, (p, p), mode="replicate")
             f0 = F.pad(f0[:, None], (p, p), mode="replicate")[:, 0]
-        source = self.source(f0)
+        source = self.source(f0) if self.source is not None else None
         x = self.conv_pre(mel)
         for i, up in enumerate(self.ups):
             x = up(F.leaky_relu(x, LRELU_SLOPE))
-            x = x + self.noise_convs[i](source)[..., : x.shape[-1]]
+            if source is not None:
+                x = x + self.noise_convs[i](source)[..., : x.shape[-1]]
             blocks = self.resblocks[i * self.num_kernels:(i + 1) * self.num_kernels]
             x = sum(b(x) for b in blocks) / self.num_kernels
         x = torch.tanh(self.conv_post(F.leaky_relu(x)))

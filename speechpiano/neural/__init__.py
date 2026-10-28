@@ -95,6 +95,36 @@ _HOMORGANIC = {frozenset(p) for p in [("P", "B"), ("T", "D"), ("K", "G")]} | {fr
 JOINED_STOP_FRAMES = 3
 
 
+def smooth_loudness(mel: torch.Tensor, symbols: list[str], frames: np.ndarray, strength: float,
+                    sigma_vowels: float = 2.0, max_gain_db: float = 6.0) -> torch.Tensor:
+    """Even out syllable-to-syllable loudness in a log-mel [1, 80, T].
+
+    Each vowel's peak level is pulled ``strength`` of the way toward a smoothed curve over
+    its neighbouring vowels (Gaussian over ``sigma_vowels`` vowels), so a syllable that
+    pops out or drops away moves back toward the sentence's line, while the slow rise and
+    fall of the sentence stays. The gain is a per-frame level change, interpolated between
+    vowel centres, so consonant-vowel contrast inside a syllable is kept. Voices trained on
+    expressive audiobooks (the male voice) jump about 3 dB more between syllables than
+    their own recordings; LJSpeech doesn't need it."""
+    bounds = np.concatenate([[0], np.cumsum(frames)]).astype(int)
+    vowels = [i for i, s in enumerate(symbols) if s[-1:].isdigit() and bounds[i + 1] > bounds[i]]
+    if strength <= 0 or len(vowels) < 3:
+        return mel
+    level = 0.5 * torch.logsumexp(2 * mel[0], dim=0).cpu().numpy()  # log amplitude per frame
+    peaks = np.array([level[bounds[i]:bounds[i + 1]].max() for i in vowels])
+    centres = np.array([(bounds[i] + bounds[i + 1] - 1) / 2 for i in vowels])
+    k = np.arange(len(vowels))
+    w = np.exp(-0.5 * ((k[:, None] - k[None, :]) / sigma_vowels) ** 2)
+    trend = (w @ peaks) / w.sum(axis=1)
+    limit = max_gain_db / (20 / math.log(10))  # dB -> natural-log amplitude
+    gain = np.clip(strength * (trend - peaks), -limit, limit)
+    track = np.interp(np.arange(mel.shape[2]), centres, gain)
+    r = 6
+    kernel = np.exp(-0.5 * (np.arange(-r, r + 1) / 3.0) ** 2)
+    track = np.convolve(np.pad(track, r, mode="edge"), kernel / kernel.sum(), mode="valid")
+    return mel + torch.from_numpy(track.astype(np.float32)).to(mel.device)[None, None, :]
+
+
 def join_stops(symbols: list[str], frames: np.ndarray, n: int = JOINED_STOP_FRAMES) -> np.ndarray:
     """Shorten stop + sp in "stop sp stop" when both stops share a place of articulation."""
     frames = frames.copy()
@@ -149,7 +179,8 @@ class NeuralTTS:
                  cmudict: str | Path | None = DEFAULT_CMUDICT, device: str | torch.device | None = None,
                  acoustic: AcousticModel | None = None, stats: dict | None = None,
                  pitch_guard: tuple[float, float] | None | str = "auto",
-                 pitch_ceiling: float | None = DEFAULT_PITCH_CEILING, voice: str | None = None):
+                 pitch_ceiling: float | None = DEFAULT_PITCH_CEILING, voice: str | None = None,
+                 loudness_smoothing: float | None = None):
         """checkpoint: "bertdur" (default when present), "bert", "pitchft", "base", or a
         checkpoint path.
         vocoder: "nsf_env" (default when present: NSF on the mel's envelope only), "nsf",
@@ -163,7 +194,10 @@ class NeuralTTS:
         its own ceiling (the checkpoint's "pitch_ceiling", else mean + 1 sd of its log F0,
         which gives LJSpeech's 270 Hz) unless one is passed.
         voice: "female" or "male" (see VOICES): that voice's checkpoint and vocoder, unless
-        checkpoint / vocoder are given explicitly."""
+        checkpoint / vocoder are given explicitly.
+        loudness_smoothing: 0-1, how far each syllable's level is pulled toward its
+        neighbours' (see smooth_loudness). None uses the value stored with the voice
+        (male: tuned to his recordings; female: 0, off)."""
         if voice is not None:
             if voice not in VOICES:
                 raise ValueError(f"voice must be one of {sorted(VOICES)}, not {voice!r}")
@@ -185,6 +219,7 @@ class NeuralTTS:
             # it, so the planned speech matches the speaker's real tempo on held-out clips.
             self.learned_duration_scale = float(ck.get("duration_scale", 1.0))
             ck_ceiling = ck.get("pitch_ceiling")
+            self.loudness_smoothing = float(ck.get("loudness_smoothing", 0.0))
             # Optional separate model for durations: a checkpoint can carry an earlier,
             # less overfit model whose duration predictor generalizes better than the final
             # one's (the Korean voice: held-out duration loss is lowest near step 2k-5k and
@@ -238,6 +273,10 @@ class NeuralTTS:
             self.learned_pitch_scale = 1.0
         if not hasattr(self, "learned_duration_scale"):
             self.learned_duration_scale = 1.0
+        if loudness_smoothing is not None:
+            self.loudness_smoothing = float(loudness_smoothing)
+        elif not hasattr(self, "loudness_smoothing"):
+            self.loudness_smoothing = 0.0
 
     # -- front end -------------------------------------------------------------------
     def _phrases(self, text: str):
@@ -383,6 +422,8 @@ class NeuralTTS:
         pitch = torch.from_numpy(norm.astype(np.float32))[None].to(self.device)
         self.acoustic.eval()
         _, mel, _ = self.acoustic.decode(x, durs, pitch)
+        if self.loudness_smoothing:
+            mel = smooth_loudness(mel, plan.symbols, np.asarray(plan.frames), self.loudness_smoothing)
         if self.nsf:  # the vocoder builds harmonics from the same pitch the decoder saw
             audio = self.vocoder(mel, torch.from_numpy(f0.astype(np.float32))[None].to(self.device))
         else:

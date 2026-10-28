@@ -116,17 +116,24 @@ clean subset, built with the same recipe and tools as the female voice (`SP_VOIC
 - **Acoustic model:** 60k steps, started from the LJSpeech model with his own pitch statistics
   (`train_acoustic.py --voice-stats`).
 - **Intonation:** BERT-fed, stretched ×2.08. Tempo correction ×1.10, his own duration caps,
-  and a 230 Hz pitch ceiling.
+  and a 230 Hz pitch ceiling. Loudness smoothing 0.3 (`NeuralTTS(loudness_smoothing=...)`) pulls
+  each syllable's level part of the way toward its neighbours'. Without it, his biggest
+  syllable-to-syllable jumps were 3 dB larger than in his own recordings (90th percentile 14.8
+  vs 12.1 dB); with it they're 11.3 dB.
+- **Decoder:** fine-tuned 15k more steps with an adversarial loss (`train_acoustic.py --decoder-only
+  --adversarial 0.1`). A mel-patch discriminator pushes the decoder toward real spectrogram texture:
+  L1 training had averaged fricative noise and fine detail into a blur, which sounded buzzy and
+  hoarse (frame-to-frame flicker 0.73 → 0.86 of his recordings; preferred by ear).
 - **Vocoder:** the envelope NSF vocoder, fine-tuned 30k steps on his audio.
 - **Tried and dropped:** a pitch fine-tune, which was worse at +12 semitones (he reaches 270 Hz
   there, inside his own range), and a BERT-fed duration predictor (correlation 0.54 vs 0.57).
 
 | Male voice | Normal | SUS | LJ held-out |
 |---|---|---|---|
-| WER | 1.6% | 0.0% | 2.9% |
-| PER | 3.0% | 2.7% | 4.3% |
+| WER | 0.0% | 0.0% | 2.9% |
+| PER | 1.5% | 3.3% | 4.4% |
 
-At +12 semitones: WER 1.6/2.2%, PER 9.1/4.8%. His real held-out recordings score PER 3.5%.
+At +12 semitones: WER 1.6/2.2%, PER 7.1/4.5%. His real held-out recordings score PER 3.5%.
 
 ### Your own voice
 

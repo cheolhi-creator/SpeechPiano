@@ -180,6 +180,8 @@ def main():
     ap.add_argument("--device", default=None)
     ap.add_argument("--checkpoints", default=str(CHECKPOINTS))
     ap.add_argument("--name", default="nsf")
+    ap.add_argument("--no-source", action="store_true",
+                    help="no harmonic source: plain HiFi-GAN fine-tuned from the pretrained weights")
     ap.add_argument("--envelope", action="store_true",
                     help="condition on the mel's pitch-smoothed envelope only (pitch comes from the F0 source)")
     ap.add_argument("--extra", default=None,
@@ -209,7 +211,8 @@ def main():
     train, val = [u["id"] for u in train], [u["id"] for u in val][:8]
     print(f"train {len(train)}  val {len(val)}", flush=True)
 
-    gen = NSFHiFiGAN.from_pretrained_hifigan(PRETRAINED, envelope=args.envelope)
+    gen = NSFHiFiGAN.from_pretrained_hifigan(PRETRAINED, envelope=args.envelope,
+                                             n_harmonics=0 if args.no_source else 8)
     n_loaded = len(gen.loaded_keys)
     gen = apply_weight_norm(gen).to(dev)
     mpd, msd = MultiPeriodDiscriminator().to(dev), MultiScaleDiscriminator().to(dev)
