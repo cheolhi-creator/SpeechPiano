@@ -377,6 +377,9 @@ The pitch is tuned (조교) by default, in two steps:
 
 The tuned project is saved as `<name>.tuned.ustx` next to the .wav, so it can be opened
 and edited in OpenUtau. `--flat` sings the untuned notes; `--rules` picks the rules.
+`--piano RH,LH` also writes `<name>_piano.wav`, the voice over those staves (chords
+included) on the project's piano synth, 6 dB under the voice. The score's tempo changes
+carry into the project, so whole songs stay in time with the piano (`--bars 1-87`).
 The rules and their settings were chosen by ear: the untamed pitch model strayed
 audibly (worst on HwangMok), and vibrato at ±30 cents was too much. The pitch model is
 random, so each run differs slightly. Melisma notes and short closed syllables (악) can still come out 30-60 cents

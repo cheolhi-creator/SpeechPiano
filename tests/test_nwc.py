@@ -43,6 +43,27 @@ class NwcTest(unittest.TestCase):
         self.assertAlmostEqual(notes[0].start, 1.0)        # tempo from the S staff: 60
         self.assertAlmostEqual(notes[-1].seconds, 2.0)
 
+    def test_piano_chords_and_tempo_map(self):
+        song = parse_nwctxt(r"""!NoteWorthyComposer(2.75)
+|AddStaff|Name:"RH"
+|Clef|Type:Treble
+|Tempo|Tempo:60|Pos:9
+|Chord|Dur:4th|Pos:-6,-4^,-2
+|Chord|Dur:4th|Pos:-6,-4,-1
+|Tempo|Tempo:120|Pos:9
+|Chord|Dur:8th|Pos:1|Dur2:Half|Pos2:-6,-4
+|Note|Dur:8th|Pos:2
+!NoteWorthyComposer-End
+""")
+        rh = song.staff("RH")
+        # C4 E4 G4, then C4 again, E4 held over (tie), A4; then C5 (8th) over C4 E4 (half), and D5.
+        self.assertEqual(sorted(rh.pitches), sorted([
+            (0.0, 1.0, 60), (0.0, 2.0, 64), (0.0, 1.0, 67), (1.0, 1.0, 60), (1.0, 1.0, 69),
+            (2.0, 0.5, 72), (2.0, 2.0, 60), (2.0, 2.0, 64), (2.5, 0.5, 74)]))
+        self.assertEqual([e.midi for e in rh.events], [60, 60, 72, 74])   # first pitch only
+        self.assertAlmostEqual(song.seconds(2.0), 2.0)                   # 60 BPM
+        self.assertAlmostEqual(song.seconds(3.0), 2.5)                   # then 120
+
 
 if __name__ == "__main__":
     unittest.main()

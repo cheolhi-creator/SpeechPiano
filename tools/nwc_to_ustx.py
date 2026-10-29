@@ -8,7 +8,8 @@ see docs/vowel_stretch.md). -o writes the score as an OpenUtau project (flat not
 voicebank's pitch model draws the pitch curve, tools/tune_ustx.py's rules tune it (tame,
 half-depth vibrato, scoop, breaths; --rules to choose), and the tuned project is saved
 next to the .wav as <name>.tuned.ustx, to open and edit in OpenUtau. --flat sings the
-flat notes instead.
+flat notes instead. --piano RH,LH also writes <name>_piano.wav: the voice over those
+staves (chords included) on the project's piano synth.
 
 The bars are moved to the start of the project (with the song's tempo); slurred notes get
 OpenUtau's "+" (hold the previous vowel). --relyric replaces the lyrics on consecutive
@@ -67,6 +68,9 @@ def main() -> None:
     ap.add_argument("--relyric", action="append", default=[])
     ap.add_argument("-o", "--out", required=True)
     ap.add_argument("--wav", help="also render the project to this .wav")
+    ap.add_argument("--piano", help="with --wav: also write <wav name>_piano.wav, the voice over "
+                                    "these staves on piano (comma-separated, e.g. RH,LH)")
+    ap.add_argument("--piano-db", type=float, default=-6, help="piano level relative to the voice (RMS)")
     ap.add_argument("--flat", action="store_true",
                     help="with --wav: sing flat notes, without the pitch model and tuning")
     ap.add_argument("--rules", default=",".join(tune_ustx.DEFAULT_RULES),
@@ -76,11 +80,15 @@ def main() -> None:
     args = ap.parse_args()
 
     first, last = (int(b) for b in args.bars.split("-"))
-    events = [e for e in read_nwc(args.nwc).staff(args.staff).events if first <= e.bar <= last]
+    song = read_nwc(args.nwc)
+    events = [e for e in song.staff(args.staff).events if first <= e.bar <= last]
     if not events:
         raise SystemExit("no events in those bars")
-    bpm = 60 * events[0].beats / events[0].seconds
-    beat0 = events[0].beat
+    beat0, beat1 = events[0].beat, events[-1].beat + events[-1].beats
+    # The song's tempo map, from the first bar on.
+    tempos = [(max(b, beat0), q) for i, (b, q) in enumerate(song.tempos)
+              if b < beat1 and (i + 1 == len(song.tempos) or song.tempos[i + 1][0] > beat0)]
+    bpm = tempos[0][1]
     notes = []
     for e in events:
         if e.midi is None:
@@ -106,8 +114,8 @@ def main() -> None:
         "  beat_per_bar: 4",
         "  beat_unit: 4",
         "tempos:",
-        "- position: 0",
-        f"  bpm: {bpm:g}",
+        *[line for b, q in tempos
+          for line in (f"- position: {round((b - beat0) * TICKS)}", f"  bpm: {q:g}")],
         "tracks:",
         f"- singer: {q(args.singer)}",
         f"  phonemizer: {args.phonemizer}",
@@ -144,10 +152,45 @@ def main() -> None:
     lines += ["  curves: []", "wave_parts: []", ""]
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text("\n".join(lines), encoding="utf-8")
-    print(f"{len(notes)} notes, {bpm:g} BPM -> {args.out}")
+    print(f"{len(notes)} notes, {' / '.join(f'{q:g}' for _, q in tempos)} BPM -> {args.out}")
     if args.wav:
         rules = None if args.flat else [r for r in args.rules.split(",") if r]
         render(args.out, args.wav, args.openutau, args.dotnet, rules)
+        if args.piano:
+            add_piano(song, args.piano.split(","), beat0, beat1, args.wav, args.piano_db)
+
+
+def add_piano(song, staves: list[str], beat0: float, beat1: float, wav: str, db: float = -6) -> Path:
+    """Mix the voice in `wav` with the staves' notes (chords included) on the project's
+    piano synth, timed by the song's tempo map; writes and returns <wav name>_piano.wav.
+    The piano's RMS is set `db` relative to the voice's (both over their sounding parts)."""
+    import numpy as np
+    import soundfile as sf
+    from speechpiano.piano import Note, PianoSynth
+    from speechpiano.wav import write_wav
+
+    voice, sr = sf.read(wav, dtype="float32")
+    if voice.ndim > 1:
+        voice = voice.mean(axis=1)
+    t0 = song.seconds(beat0)
+    notes = [Note(song.seconds(b) - t0, song.seconds(b + n) - song.seconds(b), key, 50)
+             for name in staves for b, n, key in song.staff(name).pitches if beat0 <= b < beat1]
+    piano = PianoSynth(sr).render(notes, normalize=None)
+
+    def rms(x):
+        x = x[np.abs(x) > 1e-3]
+        return float(np.sqrt(np.mean(x ** 2))) if len(x) else 1.0
+
+    piano *= rms(voice) / rms(piano) * 10 ** (db / 20)
+    n = max(len(voice), len(piano))
+    mix = np.zeros(n, dtype=np.float32)
+    mix[:len(voice)] += voice
+    mix[:len(piano)] += piano
+    mix *= 0.9 / max(float(np.abs(mix).max()), 1e-9)
+    out = Path(wav).with_name(Path(wav).stem + "_piano.wav")
+    write_wav(out, mix, sr)
+    print(f"-> {out} ({len(notes)} piano notes from {', '.join(staves)})")
+    return out
 
 
 def render(ustx: str, wav: str, openutau: str, dotnet: str, rules: list[str] | None = None) -> None:

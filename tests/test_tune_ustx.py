@@ -86,6 +86,12 @@ class TuneUstxTest(unittest.TestCase):
         assert len(done) == 1
         assert notes[0]["vibrato"]["length"] == 0 and notes[1]["vibrato"]["length"] == 55
 
+    def test_tick_seconds_follows_the_tempo_map(self):
+        p = {"tempos": [{"position": 0, "bpm": 120}, {"position": 1920, "bpm": 60}]}
+        self.assertAlmostEqual(tune_ustx.tick_seconds(p, 0), 1 / 960)
+        self.assertAlmostEqual(tune_ustx.tick_seconds(p, 1919), 1 / 960)
+        self.assertAlmostEqual(tune_ustx.tick_seconds(p, 1920), 1 / 480)
+
 
 if __name__ == "__main__":
     unittest.main()

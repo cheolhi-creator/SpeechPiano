@@ -43,11 +43,15 @@ class Staff:
     name: str
     events: list[Event] = field(default_factory=list)
     lyrics: list[str] = field(default_factory=list)
+    # Every sounding pitch, chords included (events keep only a chord's first pitch, the
+    # sung line): (start beat, length in beats, MIDI), ties merged per pitch.
+    pitches: list[tuple[float, float, int]] = field(default_factory=list)
 
 
 @dataclass
 class Song:
     staves: dict[str, Staff]
+    tempos: list[tuple[float, float]] = field(default_factory=lambda: [(0.0, 120.0)])  # (beat, quarter notes/min)
 
     @property
     def staff_names(self) -> list[str]:
@@ -55,6 +59,15 @@ class Song:
 
     def staff(self, name: str) -> Staff:
         return self.staves[name]
+
+    def seconds(self, beat: float) -> float:
+        """Song time at a beat, through the tempo map."""
+        t = 0.0
+        for (b0, q), (b1, _) in zip(self.tempos, self.tempos[1:] + [(float("inf"), 0.0)]):
+            if beat <= b0:
+                break
+            t += (min(beat, b1) - b0) * 60 / q
+        return t
 
 
 def nwctxt_from_file(path: str | Path) -> str:
@@ -128,7 +141,7 @@ def parse_nwctxt(text: str) -> Song:
         for ev in st.events:
             ev.start = sec(ev.beat)
             ev.seconds = sec(ev.beat + ev.beats) - ev.start
-    return Song(staves)
+    return Song(staves, tempos)
 
 
 def _interpret(st: Staff) -> list[tuple[float, float]]:
@@ -140,6 +153,7 @@ def _interpret(st: Staff) -> list[tuple[float, float]]:
     lyrics: list[str] = []
     prev_slur = prev_tie = False
     tied_to: Event | None = None
+    open_ties: dict[int, list] = {}
     for kind, f in st._lines:  # type: ignore[attr-defined]
         if kind == "Clef":
             clef = CLEF_MIDDLE.get(f.get("Type", "Treble"), CLEF_MIDDLE["Treble"])
@@ -164,16 +178,38 @@ def _interpret(st: Staff) -> list[tuple[float, float]]:
                 prev_slur = prev_tie = False
                 tied_to = None
             else:
-                pos = f.get("Pos", "0").split(",")[0]
-                m = re.match(r"([#bnxv]?)(-?\d+)(\^?)", pos)
-                acc, step, tie = m.group(1), int(m.group(2)), m.group(3) == "^"
-                letter0, octave0 = clef
-                idx = LETTERS.index(letter0) + step
-                letter, octv = LETTERS[idx % 7], octave0 + idx // 7
-                if acc:
-                    bar_acc[(letter, octv)] = ACC[acc]
-                alter = bar_acc.get((letter, octv), key.get(letter, 0))
-                midi = 12 * (octv + 1) + SEMI[letter] + alter + octave_shift
+                def pitch(token: str) -> tuple[int, bool]:
+                    m = re.match(r"([#bnxv]?)(-?\d+)(\^?)", token)
+                    acc, step = m.group(1), int(m.group(2))
+                    letter0, octave0 = clef
+                    idx = LETTERS.index(letter0) + step
+                    letter, octv = LETTERS[idx % 7], octave0 + idx // 7
+                    if acc:
+                        bar_acc[(letter, octv)] = ACC[acc]
+                    alter = bar_acc.get((letter, octv), key.get(letter, 0))
+                    return 12 * (octv + 1) + SEMI[letter] + alter + octave_shift, m.group(3) == "^"
+
+                # A split chord (Dur2/Pos2) holds its second set for its own length;
+                # the score moves on by the shorter one.
+                sets = [(f.get("Pos", "0"), b)]
+                if "Pos2" in f:
+                    b2 = _beats(f.get("Dur2", dur))
+                    sets.append((f["Pos2"], b2))
+                    b = min(b, b2)
+                still_open = {}
+                for tokens, length in sets:
+                    for tok in tokens.split(","):
+                        p, tied = pitch(tok)
+                        held = open_ties.pop(p, None)
+                        if held is not None and abs(held[0] + held[1] - beat) < 1e-6:
+                            held[1] += length
+                        else:
+                            held = [beat, length, p]
+                            st.pitches.append(held)  # type: ignore[arg-type]
+                        if tied:
+                            still_open[p] = held
+                open_ties = still_open
+                midi, tie = pitch(f.get("Pos", "0").split(",")[0])
                 if prev_tie and tied_to is not None and tied_to.midi == midi:
                     tied_to.beats += b
                 else:
@@ -184,6 +220,7 @@ def _interpret(st: Staff) -> list[tuple[float, float]]:
                 prev_tie = tie
             beat += b
     st.lyrics = lyrics
+    st.pitches = [tuple(p) for p in st.pitches]
     # Attach syllables: every note that starts a syllable takes the next one.
     i = 0
     for ev in st.events:

@@ -36,8 +36,11 @@ PITD = "pitd"
 GRID = 5  # ticks between PITD points, as OpenUtau writes them
 
 
-def tick_seconds(project: dict) -> float:
-    return 60.0 / (float(project["tempos"][0]["bpm"]) * int(project.get("resolution", 480)))  # OpenUtau omits its default
+def tick_seconds(project: dict, tick: int = 0) -> float:
+    """Seconds per tick at `tick`, from the project's tempo map."""
+    tempos = sorted(project["tempos"], key=lambda t: t["position"])
+    bpm = next((float(t["bpm"]) for t in reversed(tempos) if t["position"] <= tick), float(tempos[0]["bpm"]))
+    return 60.0 / (bpm * int(project.get("resolution", 480)))  # OpenUtau omits its default
 
 
 def pitd_curve(part: dict) -> dict:
@@ -100,13 +103,13 @@ def tame(project: dict, part: dict, cents: float, in_ms: float, out_ms: float,
     limited to ±center_cents and the fast part to ±cents (less on notes too short for two
     vibrato cycles, down to ±10 at 0.25 s); both widen near the note's boundaries by the
     interval to the neighbouring note, for the glide."""
-    sec = tick_seconds(project)
     curve = pitd_curve(part)
     notes = part["notes"]
-    width = max(2, round(period_ms / 1000 / sec / GRID))
     before = after = 0.0
     for i, n in enumerate(notes):
         a, b = n["position"], n["position"] + n["duration"]
+        sec = tick_seconds(project, a)
+        width = max(2, round(period_ms / 1000 / sec / GRID))
         if not any(a <= x < b for x in curve["xs"]):
             continue
         prev = notes[i - 1] if i > 0 and notes[i - 1]["position"] + notes[i - 1]["duration"] == a else None
@@ -135,10 +138,10 @@ def tame(project: dict, part: dict, cents: float, in_ms: float, out_ms: float,
 
 def add_vibrato(project: dict, part: dict, min_sec: float, if_below: float, depth: float,
                 rate_hz: float, length_pct: float, fade_in_pct: float, fade_out_pct: float) -> list[str]:
-    sec = tick_seconds(project)
     curve = pitd_curve(part)
     done = []
     for n in part["notes"]:
+        sec = tick_seconds(project, n["position"])
         if n["duration"] * sec < min_sec or n["lyric"].startswith("+"):
             continue
         a = n["position"] + int(0.4 * n["duration"])
@@ -153,12 +156,11 @@ def add_vibrato(project: dict, part: dict, min_sec: float, if_below: float, dept
 
 
 def add_scoops(project: dict, part: dict, cents: float, ms: float) -> list[str]:
-    sec = tick_seconds(project)
     curve = pitd_curve(part)
-    span = max(GRID, round(ms / 1000 / sec / GRID) * GRID)
     done = []
     for i in phrase_starts(part["notes"]):
         n = part["notes"][i]
+        span = max(GRID, round(ms / 1000 / tick_seconds(project, n["position"]) / GRID) * GRID)
         if n["lyric"] == "AP":
             continue
         span_n = min(span, n["duration"] // 2 // GRID * GRID)
@@ -170,11 +172,11 @@ def add_scoops(project: dict, part: dict, cents: float, ms: float) -> list[str]:
 
 
 def add_breaths(project: dict, part: dict, breath_sec: float, min_rest_sec: float) -> list[str]:
-    sec = tick_seconds(project)
     notes = part["notes"]
     added = []
     for i in phrase_starts(notes):
         n = notes[i]
+        sec = tick_seconds(project, n["position"])
         rest_start = 0 if i == 0 else notes[i - 1]["position"] + notes[i - 1]["duration"]
         rest = n["position"] - rest_start
         if rest * sec < min_rest_sec:
@@ -188,7 +190,7 @@ def add_breaths(project: dict, part: dict, breath_sec: float, min_rest_sec: floa
                       "tuning": 0, "phoneme_expressions": [], "phoneme_overrides": []})
     notes.extend(added)
     notes.sort(key=lambda n: n["position"])
-    return [f"AP@{b['position']} ({b['duration'] * sec:.2f}s)" for b in added]
+    return [f"AP@{b['position']} ({b['duration'] * tick_seconds(project, b['position']):.2f}s)" for b in added]
 
 
 DEFAULT_RULES = ("tame", "vibrato", "scoop", "breaths")
