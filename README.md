@@ -401,7 +401,9 @@ alto `--bars 1-88 --divisi top --lyric-edit "Ah (ah) 주=Ah (ah) _ _ _ _ 주" --
 Scores: `speechpiano.nwc` reads NoteWorthy 2.7x files and, through
 `speechpiano/nwc_binary.py`, the older binary formats (1.30-2.05); both 기드온의 300 용사
 files (1.75 and 2.05) decode to the same notes. `tools/nwc_export.py song.nwc -o
-song.nwctxt` writes the text form (NoteWorthy 2.7x opens it). `tools/nwc_to_ly.py song.nwc
+song.nwctxt` writes the text form (NoteWorthy 2.7x opens it); `--lyrics S,A=words.txt`
+places lyrics from a loosely written text file (Hangul characters, English words split
+into syllables, `_` or a lone dash for a hold) and `--check` reports how they fit. `tools/nwc_to_ly.py song.nwc
 -o score.ly --pdf` engraves the score as the reader sees it (LilyPond 2.26 in
 `G:\Hobby\lilypond`), with a bar number on every bar; `--spoken 허이 --spoken-bars
 60-63,153-156` prints spoken or shouted notes with x noteheads.

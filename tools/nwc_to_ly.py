@@ -165,6 +165,11 @@ class StaffWriter:
             else:
                 self.lyrics = lyric_words(f.get("Text", ""))
         elif kind == "Bar":
+            if self.bar == 1 and 0 < self.beat < self.measure_beats:
+                # A short first bar is a pickup: tell LilyPond before its first note.
+                first = next((i for i, x in enumerate(self.out)
+                              if not x.startswith(("\\clef", "\\key", "\\time", "\\tempo"))), len(self.out))
+                self.out.insert(first, f"\\partial 16*{int(self.beat * 4)}")
             self.bar += 1
             self.bar_acc = {}
             if self.split is None:
