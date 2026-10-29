@@ -43,6 +43,40 @@ class NwcTest(unittest.TestCase):
         self.assertAlmostEqual(notes[0].start, 1.0)        # tempo from the S staff: 60
         self.assertAlmostEqual(notes[-1].seconds, 2.0)
 
+    def test_underscore_syllable_holds_the_previous_vowel(self):
+        song = parse_nwctxt(r"""!NoteWorthyComposer(2.75)
+|AddStaff|Name:"S"
+|Lyric1|Text:"Ooo-_ (Ooo)-_ _ 거 치"
+|Clef|Type:Treble
+|Note|Dur:4th|Pos:0
+|Note|Dur:4th|Pos:1
+|Note|Dur:4th|Pos:2
+|Note|Dur:4th|Pos:3
+|Note|Dur:4th|Pos:2
+|Note|Dur:4th|Pos:1
+|Note|Dur:4th|Pos:0
+!NoteWorthyComposer-End
+""")
+        ev = song.staff("S").events
+        self.assertEqual([e.syllable for e in ev], ["Ooo", None, "(Ooo)", None, None, "거", "치"])
+        self.assertEqual([e.melisma for e in ev], [False, True, False, True, True, False, False])
+
+    def test_lyric_edit_adds_holds_and_moves_later_syllables(self):
+        text = r"""!NoteWorthyComposer(2.75)
+|AddStaff|Name:"S"
+|Lyric1|Text:"Ah 주 님"
+|Clef|Type:Treble
+|Note|Dur:4th|Pos:0
+|Note|Dur:4th|Pos:1
+|Note|Dur:4th|Pos:2
+|Note|Dur:4th|Pos:3
+!NoteWorthyComposer-End
+"""
+        self.assertEqual([e.syllable for e in parse_nwctxt(text).staff("S").events], ["Ah", "주", "님", None])
+        ev = parse_nwctxt(text, {"S": ["Ah 주=Ah _ 주"]}).staff("S").events
+        self.assertEqual([e.syllable for e in ev], ["Ah", None, "주", "님"])
+        self.assertTrue(ev[1].melisma)
+
     def test_piano_chords_and_tempo_map(self):
         song = parse_nwctxt(r"""!NoteWorthyComposer(2.75)
 |AddStaff|Name:"RH"

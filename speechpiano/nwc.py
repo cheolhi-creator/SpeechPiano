@@ -107,7 +107,10 @@ def _lyric_syllables(text: str) -> list[str]:
     return [t for t in re.split(r"[\s\-]+", text) if t]
 
 
-def parse_nwctxt(text: str) -> Song:
+def parse_nwctxt(text: str, lyric_edits: dict[str, list[str]] | None = None) -> Song:
+    """lyric_edits: per staff, rules "old tokens=new tokens" applied once each to the
+    staff's lyric syllables before they are attached to notes, e.g. holds the text lacks:
+    {"S": ["Ah (ah) 주=Ah (ah) _ _ _ 주"]}."""
     staves: dict[str, Staff] = {}
     cur: Staff | None = None
     for line in text.splitlines():
@@ -122,7 +125,7 @@ def parse_nwctxt(text: str) -> Song:
             cur._lines.append((kind, f))  # type: ignore[attr-defined]
     tempos: list[tuple[float, float]] = []
     for st in staves.values():
-        tempos += _interpret(st)
+        tempos += _interpret(st, (lyric_edits or {}).get(st.name, []))
     # Tempo marks usually sit in one staff but apply to all: one song-wide tempo map.
     tempos = sorted(set(tempos)) or [(0.0, 120.0)]
     if tempos[0][0] > 0:
@@ -144,7 +147,21 @@ def parse_nwctxt(text: str) -> Song:
     return Song(staves, tempos)
 
 
-def _interpret(st: Staff) -> list[tuple[float, float]]:
+def edit_lyrics(lyrics: list[str], rules: list[str]) -> list[str]:
+    """Replace the first run of tokens matching each rule's left side by its right side."""
+    lyrics = list(lyrics)
+    for rule in rules:
+        old, new = (side.split() for side in rule.split("="))
+        for i in range(len(lyrics) - len(old) + 1):
+            if lyrics[i:i + len(old)] == old:
+                lyrics[i:i + len(old)] = new
+                break
+        else:
+            raise ValueError(f"lyric edit {rule!r}: {' '.join(old)} not found")
+    return lyrics
+
+
+def _interpret(st: Staff, lyric_edits: list[str] = ()) -> list[tuple[float, float]]:
     """Fills st.events (times in beats; seconds set later) and returns its tempo marks."""
     clef, octave_shift = CLEF_MIDDLE["Treble"], 0
     key: dict[str, int] = {}
@@ -219,24 +236,28 @@ def _interpret(st: Staff) -> list[tuple[float, float]]:
                 prev_slur = "Slur" in dur.split(",")
                 prev_tie = tie
             beat += b
+    if lyric_edits:
+        lyrics = edit_lyrics(lyrics, list(lyric_edits))
     st.lyrics = lyrics
     st.pitches = [tuple(p) for p in st.pitches]
-    # Attach syllables: every note that starts a syllable takes the next one.
+    # Attach syllables: every note that starts a syllable takes the next one. A "_"
+    # syllable takes a note without starting one: the note holds the previous vowel.
     i = 0
     for ev in st.events:
         if ev.midi is None or ev.melisma:
             continue
-        while i < len(lyrics) and lyrics[i] == "_":
+        if i < len(lyrics) and lyrics[i] == "_":
+            ev.melisma = True
             i += 1
-        if i < len(lyrics):
+        elif i < len(lyrics):
             ev.syllable = lyrics[i]
             i += 1
     del st._lines  # type: ignore[attr-defined]
     return tempos
 
 
-def read_nwc(path: str | Path) -> Song:
-    """A .nwc (2.7x) or .nwctxt file."""
+def read_nwc(path: str | Path, lyric_edits: dict[str, list[str]] | None = None) -> Song:
+    """A .nwc (2.7x) or .nwctxt file; lyric_edits as in parse_nwctxt."""
     p = Path(path)
     text = p.read_text(encoding="utf-8", errors="replace") if p.suffix.lower() == ".nwctxt" else nwctxt_from_file(p)
-    return parse_nwctxt(text)
+    return parse_nwctxt(text, lyric_edits)

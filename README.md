@@ -380,6 +380,10 @@ and edited in OpenUtau. `--flat` sings the untuned notes; `--rules` picks the ru
 `--piano RH,LH` also writes `<name>_piano.wav`, the voice over those staves (chords
 included) on the project's piano synth, 6 dB under the voice. The score's tempo changes
 carry into the project, so whole songs stay in time with the piano (`--bars 1-87`).
+A lyric text that lacks a `_` hold shifts every later syllable; `--lyric-edit` fixes the
+text before it is placed (찬양의 심포니's soprano needs `"Ah (ah) 주=Ah (ah) _ _ _ 주"`).
+`tools/nwc_to_ly.py song.nwc -o score.ly --pdf` engraves the score as the reader sees it
+(LilyPond 2.26 in `G:\Hobby\lilypond`), with a bar number on every bar, for checking notes.
 The rules and their settings were chosen by ear: the untamed pitch model strayed
 audibly (worst on HwangMok), and vibrato at ±30 cents was too much. The pitch model is
 random, so each run differs slightly. Melisma notes and short closed syllables (악) can still come out 30-60 cents

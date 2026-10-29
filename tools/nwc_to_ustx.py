@@ -14,7 +14,8 @@ staves (chords included) on the project's piano synth.
 The bars are moved to the start of the project (with the song's tempo); slurred notes get
 OpenUtau's "+" (hold the previous vowel). --relyric replaces the lyrics on consecutive
 notes; a lyric may carry an OpenUtau phonetic hint in brackets, e.g. 라[s tt r a] for
-"stra". --singer is the voicebank's folder name under OpenUtau's Singers directory.
+"stra". --lyric-edit fixes the lyric text itself before it is placed on the notes (a
+missing "_" hold shifts every later syllable). --singer is the voicebank's folder name under OpenUtau's Singers directory.
 """
 from __future__ import annotations
 
@@ -66,6 +67,9 @@ def main() -> None:
     ap.add_argument("--singer", required=True, help="voicebank folder name under OpenUtau/Singers")
     ap.add_argument("--phonemizer", default=KOREAN_DIFFSINGER)
     ap.add_argument("--relyric", action="append", default=[])
+    ap.add_argument("--lyric-edit", action="append", default=[],
+                    help="fix the staff's lyric text before syllables are placed (e.g. holds it lacks): "
+                         "'Ah (ah) 주=Ah (ah) _ _ _ 주'; unlike --relyric, later syllables move too")
     ap.add_argument("-o", "--out", required=True)
     ap.add_argument("--wav", help="also render the project to this .wav")
     ap.add_argument("--piano", help="with --wav: also write <wav name>_piano.wav, the voice over "
@@ -80,7 +84,7 @@ def main() -> None:
     args = ap.parse_args()
 
     first, last = (int(b) for b in args.bars.split("-"))
-    song = read_nwc(args.nwc)
+    song = read_nwc(args.nwc, {args.staff: args.lyric_edit})
     events = [e for e in song.staff(args.staff).events if first <= e.bar <= last]
     if not events:
         raise SystemExit("no events in those bars")
