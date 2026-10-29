@@ -1,0 +1,253 @@
+"""Rule-based tuning (조교) of an OpenUtau project, on top of the voicebank's pitch model.
+
+python tools/tune_ustx.py tuned.ustx out.ustx [--rules tame,vibrato,scoop,breaths]
+
+The input is a project whose pitch-deviation curve (PITD) already holds the pitch model's
+output (tools/openutau_export --pitch-model --save-ustx). Each rule adds to it; the result
+stays an ordinary OpenUtau project that can be opened and edited by hand. Render it with
+tools/openutau_export (without --pitch-model, which would overwrite the curve).
+tools/nwc_to_ustx.py --wav applies all four rules by default (chosen by ear).
+
+tame       limits how far the model's curve strays from each note (it can sit a semitone
+           or more off on short notes, dive early toward the next one, or spike at a note
+           start). Its slow part (where the note sits) is soft-limited (tanh) to
+           ±--tame-center-cents and its fast part (vibrato) to ±--tame-cents (scaled
+           down on notes under 0.6 s, too short for vibrato), both
+           widening near the note's boundaries just enough for the glide to the
+           neighbouring note. Applied first, so the other rules' additions are not limited.
+vibrato    long notes (>= --vibrato-min-sec) whose model curve has little regular
+           wobble (< --vibrato-if-below cents) get OpenUtau's note vibrato: it starts
+           after the first half of the note and fades in; ±15 cents by default (half of
+           the first try, by ear).
+scoop      the first note after a rest starts --scoop-cents low and glides up to the
+           note over --scoop-ms (cosine), from the vowel onset (the note start).
+breaths    a breath note (AP) fills up to --breath-sec of each rest before a phrase.
+"""
+from __future__ import annotations
+
+import argparse
+import math
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+PITD = "pitd"
+GRID = 5  # ticks between PITD points, as OpenUtau writes them
+
+
+def tick_seconds(project: dict) -> float:
+    return 60.0 / (float(project["tempos"][0]["bpm"]) * int(project.get("resolution", 480)))  # OpenUtau omits its default
+
+
+def pitd_curve(part: dict) -> dict:
+    for c in part.setdefault("curves", []):
+        if c["abbr"] == PITD:
+            return c
+    c = {"xs": [], "ys": [], "abbr": PITD}
+    part["curves"].append(c)
+    return c
+
+
+def sample(curve: dict, xs: np.ndarray) -> np.ndarray:
+    """The curve at xs, linear between points, 0 outside them."""
+    if not curve["xs"]:
+        return np.zeros(len(xs))
+    return np.interp(xs, curve["xs"], curve["ys"], left=0, right=0)
+
+
+def add_to_curve(curve: dict, xs: np.ndarray, delta: np.ndarray) -> None:
+    """Add delta at xs, keeping the curve's existing points elsewhere."""
+    new = dict(zip(curve["xs"], curve["ys"]))
+    for x, y in zip(xs.tolist(), (sample(curve, xs) + delta).tolist()):
+        new[int(x)] = int(round(y))
+    keys = sorted(new)
+    curve["xs"], curve["ys"] = keys, [new[k] for k in keys]
+
+
+def wobble_cents(curve: dict, start: int, end: int) -> float:
+    """Extent (±cents) of the detrended curve between start and end ticks."""
+    xs = np.arange(start, end, GRID)
+    if len(xs) < 8:
+        return 0.0
+    y = sample(curve, xs)
+    y = y - np.polyval(np.polyfit(xs, y, 1), xs)
+    return math.sqrt(2) * float(np.std(y))
+
+
+def phrase_starts(notes: list[dict]) -> list[int]:
+    """Indexes of notes that follow a rest (or start the part)."""
+    return [i for i, n in enumerate(notes)
+            if i == 0 or notes[i - 1]["position"] + notes[i - 1]["duration"] < n["position"]]
+
+
+def smooth(y: np.ndarray, width: int) -> np.ndarray:
+    """Moving average over `width` points, edges reflected."""
+    if width < 2 or len(y) < 2:
+        return y.copy()
+    pad = min(width // 2, len(y) - 1)
+    padded = np.pad(y, pad, mode="reflect")
+    out = np.convolve(padded, np.ones(width) / width, mode="same")
+    return out[pad:pad + len(y)]
+
+
+def tame(project: dict, part: dict, cents: float, in_ms: float, out_ms: float,
+         center_cents: float = 15, period_ms: float = 170) -> tuple[float, float]:
+    """Soft-limit PITD inside each note; returns the largest |deviation| before and after.
+
+    The curve is split into a slow part (where the note sits, drifts, dives early) and a
+    fast part (vibrato, shorter than about one vibrato period). Mid-note the slow part is
+    limited to ±center_cents and the fast part to ±cents (less on notes too short for two
+    vibrato cycles, down to ±10 at 0.25 s); both widen near the note's boundaries by the
+    interval to the neighbouring note, for the glide."""
+    sec = tick_seconds(project)
+    curve = pitd_curve(part)
+    notes = part["notes"]
+    width = max(2, round(period_ms / 1000 / sec / GRID))
+    before = after = 0.0
+    for i, n in enumerate(notes):
+        a, b = n["position"], n["position"] + n["duration"]
+        if not any(a <= x < b for x in curve["xs"]):
+            continue
+        prev = notes[i - 1] if i > 0 and notes[i - 1]["position"] + notes[i - 1]["duration"] == a else None
+        nxt = notes[i + 1] if i + 1 < len(notes) and notes[i + 1]["position"] == b else None
+        start_extra = 100 * abs(n["tone"] - prev["tone"]) if prev else cents
+        end_extra = 100 * abs(nxt["tone"] - n["tone"]) if nxt else 0
+        t_in = min(in_ms / 1000 / sec, 0.3 * n["duration"])
+        t_out = min(out_ms / 1000 / sec, 0.2 * n["duration"])
+        x = np.arange(a - a % GRID, b, GRID)
+        x = x[x >= a]
+        y = sample(curve, x)
+        w_in = np.clip(1 - (x - a) / t_in, 0, 1) if t_in > 0 else 0 * x
+        w_out = np.clip(1 - (b - x) / t_out, 0, 1) if t_out > 0 else 0 * x
+        extra = start_extra * 0.5 * (1 - np.cos(np.pi * w_in)) + end_extra * 0.5 * (1 - np.cos(np.pi * w_out))
+        slow = smooth(y, width)
+        fast = y - slow
+        # Vibrato needs about two cycles; on shorter notes fast movement is a dive or a wobble.
+        vib_room = np.clip((n["duration"] * sec - 0.25) / 0.35, 0, 1)
+        slow_limit, fast_limit = center_cents + extra, max(10.0, cents * vib_room) + extra
+        tamed = slow_limit * np.tanh(slow / slow_limit) + fast_limit * np.tanh(fast / fast_limit)
+        before = max(before, float(np.abs(y).max()))
+        after = max(after, float(np.abs(tamed).max()))
+        add_to_curve(curve, x, tamed - y)
+    return before, after
+
+
+def add_vibrato(project: dict, part: dict, min_sec: float, if_below: float, depth: float,
+                rate_hz: float, length_pct: float, fade_in_pct: float, fade_out_pct: float) -> list[str]:
+    sec = tick_seconds(project)
+    curve = pitd_curve(part)
+    done = []
+    for n in part["notes"]:
+        if n["duration"] * sec < min_sec or n["lyric"].startswith("+"):
+            continue
+        a = n["position"] + int(0.4 * n["duration"])
+        b = n["position"] + int(0.95 * n["duration"])
+        wob = wobble_cents(curve, a, b)
+        if wob >= if_below:
+            continue
+        n["vibrato"].update({"length": length_pct, "period": round(1000 / rate_hz), "depth": depth,
+                             "in": fade_in_pct, "out": fade_out_pct, "shift": 0, "drift": 0})
+        done.append(f"{n['lyric']}@{n['position']} (model ±{wob:.0f}c)")
+    return done
+
+
+def add_scoops(project: dict, part: dict, cents: float, ms: float) -> list[str]:
+    sec = tick_seconds(project)
+    curve = pitd_curve(part)
+    span = max(GRID, round(ms / 1000 / sec / GRID) * GRID)
+    done = []
+    for i in phrase_starts(part["notes"]):
+        n = part["notes"][i]
+        if n["lyric"] == "AP":
+            continue
+        span_n = min(span, n["duration"] // 2 // GRID * GRID)
+        xs = np.arange(n["position"], n["position"] + span_n + GRID, GRID)
+        dip = -cents * 0.5 * (1 + np.cos(np.pi * (xs - n["position"]) / span_n))
+        add_to_curve(curve, xs, dip)
+        done.append(f"{n['lyric']}@{n['position']}")
+    return done
+
+
+def add_breaths(project: dict, part: dict, breath_sec: float, min_rest_sec: float) -> list[str]:
+    sec = tick_seconds(project)
+    notes = part["notes"]
+    added = []
+    for i in phrase_starts(notes):
+        n = notes[i]
+        rest_start = 0 if i == 0 else notes[i - 1]["position"] + notes[i - 1]["duration"]
+        rest = n["position"] - rest_start
+        if rest * sec < min_rest_sec:
+            continue
+        dur = min(rest, round(breath_sec / sec))
+        added.append({"position": n["position"] - dur, "duration": dur, "tone": n["tone"], "lyric": "AP",
+                      "pitch": {"data": [{"x": -25, "y": 0, "shape": "io"}, {"x": 25, "y": 0, "shape": "io"}],
+                                "snap_first": True},
+                      "vibrato": {"length": 0, "period": 175, "depth": 25, "in": 10, "out": 10,
+                                  "shift": 0, "drift": 0, "vol_link": 0},
+                      "tuning": 0, "phoneme_expressions": [], "phoneme_overrides": []})
+    notes.extend(added)
+    notes.sort(key=lambda n: n["position"])
+    return [f"AP@{b['position']} ({b['duration'] * sec:.2f}s)" for b in added]
+
+
+DEFAULT_RULES = ("tame", "vibrato", "scoop", "breaths")
+# Chosen by ear on 찬양의 심포니 (HwangMok bass, Lee Jieum soprano); vibrato at half the
+# first try's ±30 cents.
+DEFAULTS = {
+    "tame_cents": 60, "tame_center_cents": 15, "tame_in_ms": 80, "tame_out_ms": 50,
+    "vibrato_min_sec": 0.8, "vibrato_if_below": 15, "vibrato_depth": 15, "vibrato_rate": 5.8,
+    "vibrato_length": 55, "vibrato_in": 35, "vibrato_out": 15,
+    "scoop_cents": 50, "scoop_ms": 100,
+    "breath_sec": 0.35, "breath_min_rest_sec": 0.25,
+}
+
+
+def apply_rules(project: dict, rules=DEFAULT_RULES, log=print, **overrides) -> None:
+    """Apply the named rules to every voice part, in the order tame, vibrato, scoop, breaths."""
+    unknown = set(rules) - set(DEFAULT_RULES)
+    if unknown:
+        raise ValueError(f"unknown rules: {sorted(unknown)}")
+    k = {**DEFAULTS, **overrides}
+    for part in project["voice_parts"]:
+        if "tame" in rules:
+            b, a = tame(project, part, k["tame_cents"], k["tame_in_ms"], k["tame_out_ms"], k["tame_center_cents"])
+            log(f"{part['name']}: tamed, largest in-note deviation {b:.0f} -> {a:.0f} cents")
+        if "vibrato" in rules:
+            v = add_vibrato(project, part, k["vibrato_min_sec"], k["vibrato_if_below"], k["vibrato_depth"],
+                            k["vibrato_rate"], k["vibrato_length"], k["vibrato_in"], k["vibrato_out"])
+            log(f"{part['name']}: vibrato on {len(v)} notes: {', '.join(v)}")
+        if "scoop" in rules:
+            sc = add_scoops(project, part, k["scoop_cents"], k["scoop_ms"])
+            log(f"{part['name']}: scoops on {len(sc)} phrase starts")
+        if "breaths" in rules:
+            br = add_breaths(project, part, k["breath_sec"], k["breath_min_rest_sec"])
+            log(f"{part['name']}: {len(br)} breaths: {', '.join(br)}")
+
+
+def load(path) -> dict:
+    return yaml.safe_load(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def save(project: dict, path) -> None:
+    Path(path).write_text(yaml.safe_dump(project, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("ustx")
+    ap.add_argument("out")
+    ap.add_argument("--rules", default=",".join(DEFAULT_RULES),
+                    help="comma-separated, from: " + ", ".join(DEFAULT_RULES) + " (default: all)")
+    for name, value in DEFAULTS.items():
+        ap.add_argument("--" + name.replace("_", "-"), type=float, default=value)
+    args = ap.parse_args()
+    project = load(args.ustx)
+    rules = [r for r in args.rules.split(",") if r]
+    apply_rules(project, rules, **{name: getattr(args, name) for name in DEFAULTS})
+    save(project, args.out)
+    print(f"-> {args.out}")
+
+
+if __name__ == "__main__":
+    main()

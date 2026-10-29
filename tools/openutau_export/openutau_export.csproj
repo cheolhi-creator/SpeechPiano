@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Headless OpenUtau export: renders a .ustx to .wav through OpenUtau's own engine.
+       Build: dotnet build -c Release -p:OpenUtauDir=G:\Hobby\OpenUtau -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <OpenUtauDir Condition="'$(OpenUtauDir)' == ''">G:\Hobby\OpenUtau</OpenUtauDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Loaded at run time from the OpenUtau folder (see Program.cs), not copied. -->
+    <Reference Include="OpenUtau.Core" HintPath="$(OpenUtauDir)\OpenUtau.Core.dll" Private="false" />
+    <Reference Include="NAudio.Core" HintPath="$(OpenUtauDir)\NAudio.Core.dll" Private="false" />
+    <Reference Include="Serilog" HintPath="$(OpenUtauDir)\Serilog.dll" Private="false" />
+  </ItemGroup>
+</Project>

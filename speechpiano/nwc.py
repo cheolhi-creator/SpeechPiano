@@ -1,0 +1,205 @@
+"""Read NoteWorthy Composer files (.nwc 2.7x, or exported .nwctxt): one staff's notes,
+rests and lyric syllables.
+
+    >>> song = read_nwc("song.nwc")
+    >>> song.staff_names                       # ['S', 'A', 'T', 'B', 'RH', 'LH']
+    >>> events = song.staff("B").events        # notes and rests with times, pitches, syllables
+
+.nwc 2.75 files are "[NWZ]" + zlib, and the decompressed file carries the nwctxt text.
+Older binary-only .nwc files are not supported (export them as .nwctxt).
+
+Lyrics: each note takes the next syllable of Lyric1, except notes that continue a slur
+or a tie (melisma) and grace notes. A "_" syllable is a melisma placeholder.
+"""
+from __future__ import annotations
+
+import re
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DUR_BEATS = {"Whole": 4.0, "Half": 2.0, "4th": 1.0, "8th": 0.5, "16th": 0.25, "32nd": 0.125, "64th": 0.0625}
+# MIDI note on the middle staff line, per clef.
+CLEF_MIDDLE = {"Treble": ("B", 4), "Bass": ("D", 3), "Alto": ("C", 4), "Tenor": ("A", 3), "Percussion": ("D", 3)}
+LETTERS = "CDEFGAB"
+SEMI = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+ACC = {"#": 1, "b": -1, "n": 0, "x": 2, "v": -2}
+
+
+@dataclass
+class Event:
+    bar: int                 # 1-based bar number (a pickup bar counts as a bar)
+    beat: float              # start, in quarter notes from the song start
+    beats: float             # length in quarter notes (ties merged into the first note)
+    start: float             # seconds
+    seconds: float
+    midi: int | None         # None for a rest
+    syllable: str | None = None   # lyric syllable starting on this note
+    melisma: bool = False    # continues the previous note's syllable (slur)
+
+
+@dataclass
+class Staff:
+    name: str
+    events: list[Event] = field(default_factory=list)
+    lyrics: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Song:
+    staves: dict[str, Staff]
+
+    @property
+    def staff_names(self) -> list[str]:
+        return list(self.staves)
+
+    def staff(self, name: str) -> Staff:
+        return self.staves[name]
+
+
+def nwctxt_from_file(path: str | Path) -> str:
+    data = Path(path).read_bytes()
+    if data.startswith(b"[NWZ]"):
+        data = zlib.decompress(data[6:])
+    i = data.find(b"!NoteWorthyComposer")
+    if i < 0:
+        raise ValueError("no nwctxt section; export the file from NoteWorthy as .nwctxt")
+    return data[i:].decode("utf-8", errors="replace")
+
+
+def _fields(line: str) -> tuple[str, dict[str, str]]:
+    parts = line.strip().split("|")[1:]
+    kind, out = parts[0], {}
+    for p in parts[1:]:
+        if ":" in p:
+            k, v = p.split(":", 1)
+            out[k] = v
+    return kind, out
+
+
+def _beats(dur: str) -> float:
+    flags = dur.split(",")
+    b = DUR_BEATS[flags[0]]
+    if "DblDotted" in flags:
+        b *= 1.75
+    elif "Dotted" in flags:
+        b *= 1.5
+    if any(f.startswith("Triplet") for f in flags):
+        b *= 2 / 3
+    return b
+
+
+def _lyric_syllables(text: str) -> list[str]:
+    text = text.strip('"').replace("\\n", " ").replace("\\r", " ")
+    return [t for t in re.split(r"[\s\-]+", text) if t]
+
+
+def parse_nwctxt(text: str) -> Song:
+    staves: dict[str, Staff] = {}
+    cur: Staff | None = None
+    for line in text.splitlines():
+        if not line.startswith("|"):
+            continue
+        kind, f = _fields(line)
+        if kind == "AddStaff":
+            cur = Staff(f.get("Name", str(len(staves))).strip('"'))
+            staves[cur.name] = cur
+            cur._lines = []  # type: ignore[attr-defined]
+        elif cur is not None:
+            cur._lines.append((kind, f))  # type: ignore[attr-defined]
+    tempos: list[tuple[float, float]] = []
+    for st in staves.values():
+        tempos += _interpret(st)
+    # Tempo marks usually sit in one staff but apply to all: one song-wide tempo map.
+    tempos = sorted(set(tempos)) or [(0.0, 120.0)]
+    if tempos[0][0] > 0:
+        tempos.insert(0, (0.0, tempos[0][1]))
+    tb = [b for b, _ in tempos]
+    ts = [0.0]
+    for (b0, q0), (b1, _) in zip(tempos, tempos[1:]):
+        ts.append(ts[-1] + (b1 - b0) * 60 / q0)
+
+    def sec(beat: float) -> float:
+        import bisect
+        i = bisect.bisect_right(tb, beat) - 1
+        return ts[i] + (beat - tb[i]) * 60 / tempos[i][1]
+
+    for st in staves.values():
+        for ev in st.events:
+            ev.start = sec(ev.beat)
+            ev.seconds = sec(ev.beat + ev.beats) - ev.start
+    return Song(staves)
+
+
+def _interpret(st: Staff) -> list[tuple[float, float]]:
+    """Fills st.events (times in beats; seconds set later) and returns its tempo marks."""
+    clef, octave_shift = CLEF_MIDDLE["Treble"], 0
+    key: dict[str, int] = {}
+    bar_acc: dict[tuple[str, int], int] = {}
+    beat, bar, tempos = 0.0, 1, []
+    lyrics: list[str] = []
+    prev_slur = prev_tie = False
+    tied_to: Event | None = None
+    for kind, f in st._lines:  # type: ignore[attr-defined]
+        if kind == "Clef":
+            clef = CLEF_MIDDLE.get(f.get("Type", "Treble"), CLEF_MIDDLE["Treble"])
+            octave_shift = {"Octave Up": 12, "Octave Down": -12}.get(f.get("OctaveShift", ""), 0)
+        elif kind == "Key":
+            key = {s[0]: ACC[s[1]] for s in f.get("Signature", "C").split(",") if len(s) == 2}
+        elif kind == "Tempo":
+            base = _beats(f["Base"]) if "Base" in f else 1.0
+            tempos.append((beat, float(f.get("Tempo", 120)) * base))
+        elif kind == "Lyric1":
+            lyrics = _lyric_syllables(f.get("Text", ""))
+        elif kind == "Bar":
+            bar += 1
+            bar_acc = {}
+        elif kind in ("Note", "Chord", "Rest", "RestChord"):
+            dur = f.get("Dur", "4th")
+            if "Grace" in dur.split(","):
+                continue
+            b = _beats(dur)
+            if kind == "Rest":
+                st.events.append(Event(bar, beat, b, 0.0, 0.0, None))
+                prev_slur = prev_tie = False
+                tied_to = None
+            else:
+                pos = f.get("Pos", "0").split(",")[0]
+                m = re.match(r"([#bnxv]?)(-?\d+)(\^?)", pos)
+                acc, step, tie = m.group(1), int(m.group(2)), m.group(3) == "^"
+                letter0, octave0 = clef
+                idx = LETTERS.index(letter0) + step
+                letter, octv = LETTERS[idx % 7], octave0 + idx // 7
+                if acc:
+                    bar_acc[(letter, octv)] = ACC[acc]
+                alter = bar_acc.get((letter, octv), key.get(letter, 0))
+                midi = 12 * (octv + 1) + SEMI[letter] + alter + octave_shift
+                if prev_tie and tied_to is not None and tied_to.midi == midi:
+                    tied_to.beats += b
+                else:
+                    ev = Event(bar, beat, b, 0.0, 0.0, midi, melisma=prev_slur)
+                    st.events.append(ev)
+                    tied_to = ev
+                prev_slur = "Slur" in dur.split(",")
+                prev_tie = tie
+            beat += b
+    st.lyrics = lyrics
+    # Attach syllables: every note that starts a syllable takes the next one.
+    i = 0
+    for ev in st.events:
+        if ev.midi is None or ev.melisma:
+            continue
+        while i < len(lyrics) and lyrics[i] == "_":
+            i += 1
+        if i < len(lyrics):
+            ev.syllable = lyrics[i]
+            i += 1
+    del st._lines  # type: ignore[attr-defined]
+    return tempos
+
+
+def read_nwc(path: str | Path) -> Song:
+    """A .nwc (2.7x) or .nwctxt file."""
+    p = Path(path)
+    text = p.read_text(encoding="utf-8", errors="replace") if p.suffix.lower() == ".nwctxt" else nwctxt_from_file(p)
+    return parse_nwctxt(text)

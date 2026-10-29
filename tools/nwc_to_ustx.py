@@ -1,0 +1,185 @@
+"""Sing one staff of a NoteWorthy Composer score with a DiffSinger voicebank in OpenUtau.
+
+python tools/nwc_to_ustx.py song.nwc --staff B --bars 4-12 --singer HwangMok_DS     --relyric "오케 스트 라=오 케 라[s tt r a]" -o bass.ustx --wav bass.wav
+
+This is the project's singing path (the KSS speech voice sang in tune but unrealistically,
+see docs/vowel_stretch.md). -o writes the score as an OpenUtau project (flat note pitch).
+--wav also sings it with tools/openutau_export (OpenUtau's engine, on the CPU): the
+voicebank's pitch model draws the pitch curve, tools/tune_ustx.py's rules tune it (tame,
+half-depth vibrato, scoop, breaths; --rules to choose), and the tuned project is saved
+next to the .wav as <name>.tuned.ustx, to open and edit in OpenUtau. --flat sings the
+flat notes instead.
+
+The bars are moved to the start of the project (with the song's tempo); slurred notes get
+OpenUtau's "+" (hold the previous vowel). --relyric replaces the lyrics on consecutive
+notes; a lyric may carry an OpenUtau phonetic hint in brackets, e.g. 라[s tt r a] for
+"stra". --singer is the voicebank's folder name under OpenUtau's Singers directory.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from speechpiano.nwc import read_nwc  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tune_ustx  # noqa: E402
+
+TICKS = 480  # per quarter note
+KOREAN_DIFFSINGER = "OpenUtau.Core.DiffSinger.DiffSingerKoreanPhonemizer"
+EXPORTER = Path(__file__).resolve().parent / "openutau_export"
+
+
+def q(s: str) -> str:
+    """YAML scalar (JSON strings are valid YAML)."""
+    return json.dumps(s, ensure_ascii=False)
+
+
+def relyric(notes: list[dict], rules: list[str]) -> None:
+    for rule in rules:
+        # split on spaces outside [phonetic hints]
+        old, new = (re.findall(r"[^\s\[]+(?:\[[^\]]*\])?", side) for side in rule.split("="))
+        if len(old) != len(new):
+            raise SystemExit(f"--relyric {rule!r}: both sides need the same number of notes")
+        for i in range(len(notes) - len(old) + 1):
+            if [n["lyric"] for n in notes[i:i + len(old)]] == old:
+                for n, lyric in zip(notes[i:i + len(old)], new):
+                    n["lyric"] = lyric
+                break
+        else:
+            raise SystemExit(f"--relyric {rule!r}: {' '.join(old)} not found on consecutive notes")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("nwc")
+    ap.add_argument("--staff", required=True)
+    ap.add_argument("--bars", required=True, help="first-last, e.g. 4-12")
+    ap.add_argument("--singer", required=True, help="voicebank folder name under OpenUtau/Singers")
+    ap.add_argument("--phonemizer", default=KOREAN_DIFFSINGER)
+    ap.add_argument("--relyric", action="append", default=[])
+    ap.add_argument("-o", "--out", required=True)
+    ap.add_argument("--wav", help="also render the project to this .wav")
+    ap.add_argument("--flat", action="store_true",
+                    help="with --wav: sing flat notes, without the pitch model and tuning")
+    ap.add_argument("--rules", default=",".join(tune_ustx.DEFAULT_RULES),
+                    help="with --wav: tuning rules, comma-separated ('' for the pitch model alone)")
+    ap.add_argument("--openutau", default=r"G:\Hobby\OpenUtau", help="portable OpenUtau folder")
+    ap.add_argument("--dotnet", default=r"G:\Hobby\dotnet10", help="folder with the .NET 10 SDK")
+    args = ap.parse_args()
+
+    first, last = (int(b) for b in args.bars.split("-"))
+    events = [e for e in read_nwc(args.nwc).staff(args.staff).events if first <= e.bar <= last]
+    if not events:
+        raise SystemExit("no events in those bars")
+    bpm = 60 * events[0].beats / events[0].seconds
+    beat0 = events[0].beat
+    notes = []
+    for e in events:
+        if e.midi is None:
+            continue
+        lyric = "+" if e.melisma else (e.syllable or "아")
+        notes.append({"position": round((e.beat - beat0) * TICKS), "duration": round(e.beats * TICKS),
+                      "tone": e.midi, "lyric": lyric})
+    relyric(notes, args.relyric)
+
+    name = Path(args.out).stem
+    lines = [
+        f"name: {q(name)}",
+        "comment: ''",
+        "output_dir: Vocal",
+        "cache_dir: UCache",
+        "ustx_version: '0.10'",
+        f"resolution: {TICKS}",
+        f"bpm: {bpm:g}",
+        "beat_per_bar: 4",
+        "beat_unit: 4",
+        "time_signatures:",
+        "- bar_position: 0",
+        "  beat_per_bar: 4",
+        "  beat_unit: 4",
+        "tempos:",
+        "- position: 0",
+        f"  bpm: {bpm:g}",
+        "tracks:",
+        f"- singer: {q(args.singer)}",
+        f"  phonemizer: {args.phonemizer}",
+        "  renderer_settings:",
+        "    renderer: DIFFSINGER",
+        f"  track_name: {q(args.staff)}",
+        "  mute: false",
+        "  solo: false",
+        "  volume: 0",
+        "  pan: 0",
+        "voice_parts:",
+        f"- name: {q(args.staff)}",
+        "  comment: ''",
+        "  track_no: 0",
+        "  position: 0",
+        "  notes:",
+    ]
+    for n in notes:
+        lines += [
+            f"  - position: {n['position']}",
+            f"    duration: {n['duration']}",
+            f"    tone: {n['tone']}",
+            f"    lyric: {q(n['lyric'])}",
+            "    pitch:",
+            "      data:",
+            "      - {x: -25, y: 0, shape: io}",
+            "      - {x: 25, y: 0, shape: io}",
+            "      snap_first: true",
+            "    vibrato: {length: 0, period: 175, depth: 25, in: 10, out: 10, shift: 0, drift: 0, vol_link: 0}",
+            "    note_expressions: []",
+            "    phoneme_expressions: []",
+            "    phoneme_overrides: []",
+        ]
+    lines += ["  curves: []", "wave_parts: []", ""]
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.out).write_text("\n".join(lines), encoding="utf-8")
+    print(f"{len(notes)} notes, {bpm:g} BPM -> {args.out}")
+    if args.wav:
+        rules = None if args.flat else [r for r in args.rules.split(",") if r]
+        render(args.out, args.wav, args.openutau, args.dotnet, rules)
+
+
+def render(ustx: str, wav: str, openutau: str, dotnet: str, rules: list[str] | None = None) -> None:
+    """Sing the project: flat notes if rules is None, else the voicebank's pitch model
+    tuned by those tune_ustx rules (saved as <wav name>.tuned.ustx)."""
+    exe = EXPORTER / "bin" / "Release" / "net10.0" / "openutau_export.exe"
+    env = dict(os.environ, DOTNET_ROOT=dotnet)
+    if not exe.exists():
+        subprocess.run([str(Path(dotnet) / "dotnet.exe"), "build", str(EXPORTER), "-c", "Release",
+                        "-nologo", "-v", "q", f"-p:OpenUtauDir={openutau}"], check=True, env=env)
+    wav_path = Path(wav).resolve()
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def export(project: Path, *extra: str) -> None:
+        r = subprocess.run([str(exe), openutau, str(project), str(wav_path), *extra],
+                           env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            sys.stderr.write(r.stdout[-3000:] + r.stderr[-3000:])
+            raise SystemExit(f"render failed ({r.returncode})")
+
+    if rules is None:
+        export(Path(ustx).resolve())
+    else:
+        tuned = wav_path.with_suffix(".tuned.ustx")
+        export(Path(ustx).resolve(), "--pitch-model", "--save-ustx", str(tuned), "--save-only")
+        project = tune_ustx.load(tuned)
+        tune_ustx.apply_rules(project, rules)
+        tune_ustx.save(project, tuned)
+        export(tuned)
+        print(f"-> {tuned}")
+    print(f"-> {wav}")
+
+
+if __name__ == "__main__":
+    main()

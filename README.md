@@ -350,6 +350,45 @@ recognizer suggests: in a blind test (4 clips per method, `samples/piano_ko/list
 they heard 140 of 153 syllables (92%): all of them at ~2,000 and ~700 notes/s, 78% at
 ~1,000. One listener and 4 clips per method is a small sample.
 
+## Singing
+
+Singing uses DiffSinger voicebanks through OpenUtau, not the speech voices: the KSS voice
+sang in tune but sounded unrealistic (no sung phonation in a speech corpus; see
+`docs/vowel_stretch.md`). `tools/nwc_to_ustx.py` writes one staff of a NoteWorthy score as
+an OpenUtau project and, with `--wav`, sings it through OpenUtau's own engine on the CPU
+(`tools/openutau_export`, a small .NET 10 program that loads `OpenUtau.Core.dll`):
+
+```bash
+python tools/nwc_to_ustx.py song.nwc --staff B --bars 4-12 --singer HwangMok_DS --relyric "오케 스트 라=오 케 라[s tt r a]" -o samples/diffsinger/bass.ustx --wav samples/diffsinger/bass.wav
+```
+
+The pitch is tuned (조교) by default, in two steps:
+
+1. The voicebank's own pitch model draws the curve (OpenUtau's "Load rendered pitch"):
+   scoops, overshoot and vibrato learned from singing. Flat notes sound mechanical.
+2. `tools/tune_ustx.py` corrects and adds to it:
+   - **tame**: the model can sit a semitone or more off on short notes and dive early
+     toward the next one. Each note's slow pitch is held to ±15 cents, and its vibrato
+     to ±60 (less on notes too short for vibrato). Glides between notes are kept.
+   - **vibrato**: ±15 cents at 5.8 Hz, starting late and fading in, on long notes
+     where the model has none.
+   - **scoop**: phrase starts rise from 50 cents below over 100 ms.
+   - **breaths**: the voicebank's breath (AP) in the 0.35 s before each phrase.
+
+The tuned project is saved as `<name>.tuned.ustx` next to the .wav, so it can be opened
+and edited in OpenUtau. `--flat` sings the untuned notes; `--rules` picks the rules.
+The rules and their settings were chosen by ear: the untamed pitch model strayed
+audibly (worst on HwangMok), and vibrato at ±30 cents was too much. The pitch model is
+random, so each run differs slightly. Melisma notes and short closed syllables (악) can still come out 30-60 cents
+off when the curve itself is right: the acoustic model doesn't follow the curve there.
+
+Setup (outside the repo): portable OpenUtau in `G:\Hobby\OpenUtau` with Korean voicebanks in
+`Singers\` — `HwangMok_DS` (male, low; GYUTAENG), `Leejieum_DS_008` (female; 마따따비),
+`POTG DS 4.0` (Team Coda) — and their vocoders in `Dependencies\`; the .NET 10 SDK in
+`G:\Hobby\dotnet10` (`--openutau`, `--dotnet` to change). The voicebanks are free for
+non-commercial use with the voice named; commercial use needs the creator's permission
+(Lee Jieum: allowed with credit).
+
 ## Testing
 
 ```
