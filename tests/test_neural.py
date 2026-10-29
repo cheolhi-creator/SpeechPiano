@@ -109,6 +109,18 @@ class NeuralPartsTest(unittest.TestCase):
         self.assertLess(after[2] - after[0], before[2] - before[0])  # the loud vowel moved toward its neighbours
         self.assertTrue(torch.equal(smooth_loudness(mel, syms, frames, 0.0), mel))  # 0 = off
 
+    def test_lengthen_post_pause_stops(self):
+        from speechpiano.neural import lengthen_post_pause_stops
+        # "big, ugly duckling. at": ugly's g (after a comma, inside the word) is lengthened;
+        # big's g (word-final) and at's t (word-final, after a pause) are not.
+        syms = ["B", "IH1", "G", ",", "AH1", "G", "L", "IY0", "sp", "D", "AH1", "K", ".", "AE1", "T", "$"]
+        frames = np.array([5, 10, 8, 13, 7, 10, 7, 10, 5, 5, 6, 6, 4, 6, 6, 2])
+        out = lengthen_post_pause_stops(syms, frames)
+        self.assertEqual(out[5], 16)                      # 10 x 1.6
+        self.assertEqual(list(out[:5]), [5, 10, 8, 13, 7])
+        self.assertEqual(out[14], 6)
+        self.assertEqual(lengthen_post_pause_stops(["sp", "AH1", "G", "L"], np.array([2, 7, 14, 6]))[2], 16)  # capped
+
     def test_join_stops(self):
         from speechpiano.neural import join_stops
         syms = ["OW1", "L", "D", "sp", "D", "AH1", "K", "sp", "S", "IH1", "T", "sp", "K"]

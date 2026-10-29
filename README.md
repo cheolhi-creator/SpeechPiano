@@ -64,6 +64,12 @@ tts.plan("Hi.", cap_durations=False)                # learned lengths are capped
 NeuralTTS(pitch_ceiling=None)                       # the planned contour is softly capped at 270 Hz
                                                     # by default (vowels near the top of her range picked
                                                     # up hiss); pitch_shift / pitch_range still apply on top
+                                                    # commas, semicolons and colons are rendered as a plain
+                                                    # pause (the plan still uses them for timing and pitch):
+                                                    # after a comma the decoder swallowed the g of "ugly"
+                                                    # ("small, ugly") and blurred "upper"/"odd"; and the
+                                                    # first stop inside a vowel-initial word after a pause
+                                                    # gets x1.6 its length, up to 16 frames (chosen by ear)
 tts.save("Hello world.", "rules.wav", durations="rules", pitch="rules")  # SpeechPiano's rules
 tts.save("Hello world.", "high.wav", pitch_shift=4, pitch_range=1.5, speed=0.9)
 

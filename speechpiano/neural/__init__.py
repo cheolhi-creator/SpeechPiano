@@ -29,7 +29,7 @@ from .. import prosody as rule_prosody
 from ..wav import play, write_wav
 from .audio import FRAME_MS, SAMPLE_RATE
 from .model import AcousticConfig, AcousticModel, expand_token_values, smooth_frames
-from .symbols import BOS, EOS, SP, SYMBOL_ID, make_g2p, phrases_to_symbols, text_to_phrases
+from .symbols import BOS, EOS, PUNCT, SP, SYMBOL_ID, make_g2p, phrases_to_symbols, text_to_phrases
 from .nsf_vocoder import NSFHiFiGAN, is_nsf_checkpoint
 from .vocoder import HiFiGAN
 
@@ -95,6 +95,9 @@ _HOMORGANIC = {frozenset(p) for p in [("P", "B"), ("T", "D"), ("K", "G")]} | {fr
 JOINED_STOP_FRAMES = 3
 
 
+MID_PUNCT = {",", ";", ":"}  # rendered as a plain pause; see NeuralTTS.render
+
+
 def smooth_loudness(mel: torch.Tensor, symbols: list[str], frames: np.ndarray, strength: float,
                     sigma_vowels: float = 2.0, max_gain_db: float = 6.0) -> torch.Tensor:
     """Even out syllable-to-syllable loudness in a log-mel [1, 80, T].
@@ -123,6 +126,27 @@ def smooth_loudness(mel: torch.Tensor, symbols: list[str], frames: np.ndarray, s
     kernel = np.exp(-0.5 * (np.arange(-r, r + 1) / 3.0) ** 2)
     track = np.convolve(np.pad(track, r, mode="edge"), kernel / kernel.sum(), mode="valid")
     return mel + torch.from_numpy(track.astype(np.float32)).to(mel.device)[None, None, :]
+
+
+STOPS = {"P", "B", "T", "D", "K", "G"}
+POST_PAUSE_STOP_FRAMES = 16  # ~185 ms; chosen by ear for "a big, ugly duckling"
+
+
+def lengthen_post_pause_stops(symbols: list[str], frames: np.ndarray, scale: float = 1.6,
+                              limit: int = POST_PAUSE_STOP_FRAMES) -> np.ndarray:
+    """Give the first stop of a vowel-initial word after a pause more time ("ugly" after a
+    comma, "upper", "eager" at the start of a phrase): x``scale``, up to ``limit`` frames.
+
+    The decoder renders this stop weakly (LJSpeech has few vowel-initial words after a
+    pause); a longer hold makes it audible. Only stops inside the word are touched, not
+    word-final ones ("at", "odd")."""
+    frames = frames.copy()
+    for i in range(1, len(symbols) - 2):
+        after_pause = symbols[i - 1] in (SP, BOS) or symbols[i - 1] in PUNCT
+        if (after_pause and symbols[i][-1:].isdigit() and symbols[i + 1] in STOPS
+                and symbols[i + 2] not in (SP, EOS) and symbols[i + 2] not in PUNCT):
+            frames[i + 1] = max(frames[i + 1], min(limit, round(frames[i + 1] * scale)))
+    return frames
 
 
 def join_stops(symbols: list[str], frames: np.ndarray, n: int = JOINED_STOP_FRAMES) -> np.ndarray:
@@ -273,6 +297,7 @@ class NeuralTTS:
             self.learned_pitch_scale = 1.0
         if not hasattr(self, "learned_duration_scale"):
             self.learned_duration_scale = 1.0
+        self.pause_for_commas = True  # see render(); False renders the comma token itself
         if loudness_smoothing is not None:
             self.loudness_smoothing = float(loudness_smoothing)
         elif not hasattr(self, "loudness_smoothing"):
@@ -381,6 +406,7 @@ class NeuralTTS:
                 frames = np.minimum(frames, np.maximum(caps, 1))
                 if self.lang == "en":
                     frames = join_stops(symbols, frames)
+                    frames = lengthen_post_pause_stops(symbols, frames)
         else:
             raise ValueError("durations must be 'learned' or 'rules'")
         frames[0] = max(frames[0], 1)
@@ -414,8 +440,23 @@ class NeuralTTS:
         if plan.frames.sum() == 0:
             return np.zeros(0, dtype=np.float32)
         assert len(plan.f0_hz) == plan.frames.sum(), "f0_hz must have one value per frame"
-        tokens = torch.tensor([[self.symbol_id[s] for s in plan.symbols]], device=self.device)
-        x, _ = self.acoustic.encode(tokens, torch.tensor([len(plan.symbols)], device=self.device))
+        symbols = plan.symbols
+        if self.lang == "en" and self.pause_for_commas:
+            # The decoder renders the first syllable after a comma weakly: the female voice
+            # drops the g of "ugly" in "small, ugly" and blurs the first vowel of "upper"
+            # and "odd" (LJSpeech has few vowel-initial words after a comma). The plan
+            # (pause length, pitch) still comes from the comma; only the sound is made
+            # from a plain pause, which restores them.
+            symbols = [SP if s in MID_PUNCT else s for s in symbols]
+        if self.lang == "ko":
+            # The Korean voice fades the last syllable before . ? ! the way KSS sentences
+            # end, and loses its consonant: 가가 and 어디가 were heard as "가아" / "어디아"
+            # (the ㄱ dipped 2-4 dB instead of the recordings' 8-12). Timing and pitch still
+            # come from the punctuation; only the decoder sees a plain pause, which a native
+            # listener heard as a clear ㄱ.
+            symbols = [SP if s in KO_FINAL_PUNCT else s for s in symbols]
+        tokens = torch.tensor([[self.symbol_id[s] for s in symbols]], device=self.device)
+        x, _ = self.acoustic.encode(tokens, torch.tensor([len(symbols)], device=self.device))
         durs = torch.from_numpy(np.asarray(plan.frames, dtype=np.int64))[None].to(self.device)
         f0 = soft_limit_pitch(plan.f0_hz, *self.pitch_guard) if self.pitch_guard else plan.f0_hz
         norm = (np.log(np.maximum(f0, 1.0)) - self.stats["lf0_mean"]) / self.stats["lf0_std"]
