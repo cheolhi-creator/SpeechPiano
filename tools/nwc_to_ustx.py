@@ -15,7 +15,9 @@ The bars are moved to the start of the project (with the song's tempo); slurred 
 OpenUtau's "+" (hold the previous vowel). --relyric replaces the lyrics on consecutive
 notes; a lyric may carry an OpenUtau phonetic hint in brackets, e.g. 라[s tt r a] for
 "stra". --lyric-edit fixes the lyric text itself before it is placed on the notes (a
-missing "_" hold shifts every later syllable). --singer is the voicebank's folder name under OpenUtau's Singers directory.
+missing "_" hold shifts every later syllable). --note-fix corrects a wrong pitch in the
+score (BAR:SYLLABLE=NOTE). Where a staff splits into chords (divisi), --divisi top or
+bottom picks the line. --singer is the voicebank's folder name under OpenUtau's Singers directory.
 """
 from __future__ import annotations
 
@@ -44,6 +46,27 @@ def q(s: str) -> str:
     return json.dumps(s, ensure_ascii=False)
 
 
+def note_midi(name: str) -> int:
+    """'Bb3' -> 58, 'F#4' -> 66, 'C4' -> 60."""
+    m = re.fullmatch(r"([A-Ga-g])([#b]?)(-?\d)", name.strip())
+    if not m:
+        raise SystemExit(f"bad note name {name!r} (e.g. Bb3, F#4)")
+    letter, acc, octave = m.groups()
+    return 12 * (int(octave) + 1) + "C D EF G A B".index(letter.upper()) + {"#": 1, "b": -1, "": 0}[acc]
+
+
+def fix_note(events, fix: str) -> None:
+    """'31:찬=Bb3': the note in bar 31 that starts the syllable 찬 sings Bb3 instead."""
+    where, name = fix.split("=")
+    bar, syllable = where.split(":")
+    for e in events:
+        if e.bar == int(bar) and e.syllable == syllable and e.midi is not None:
+            print(f"--note-fix: bar {bar} {syllable} {e.midi} -> {note_midi(name)}")
+            e.midi = note_midi(name)
+            return
+    raise SystemExit(f"--note-fix {fix!r}: no note starting {syllable} in bar {bar}")
+
+
 def relyric(notes: list[dict], rules: list[str]) -> None:
     for rule in rules:
         # split on spaces outside [phonetic hints]
@@ -70,6 +93,11 @@ def main() -> None:
     ap.add_argument("--lyric-edit", action="append", default=[],
                     help="fix the staff's lyric text before syllables are placed (e.g. holds it lacks): "
                          "'Ah (ah) 주=Ah (ah) _ _ _ 주'; unlike --relyric, later syllables move too")
+    ap.add_argument("--divisi", choices=("first", "top", "bottom"), default="first",
+                    help="where the staff splits into chords: sing the top (e.g. 1st soprano) or bottom "
+                         "note; default: the chord's first note as written")
+    ap.add_argument("--note-fix", action="append", default=[],
+                    help="correct a wrong note in the score: BAR:SYLLABLE=NOTE, e.g. '31:찬=Bb3'")
     ap.add_argument("-o", "--out", required=True)
     ap.add_argument("--wav", help="also render the project to this .wav")
     ap.add_argument("--piano", help="with --wav: also write <wav name>_piano.wav, the voice over "
@@ -88,6 +116,16 @@ def main() -> None:
     events = [e for e in song.staff(args.staff).events if first <= e.bar <= last]
     if not events:
         raise SystemExit("no events in those bars")
+    if args.divisi != "first":
+        pick = max if args.divisi == "top" else min
+        chord_notes = {}
+        for b, _, key in song.staff(args.staff).pitches:
+            chord_notes.setdefault(round(b, 6), []).append(key)
+        for e in events:
+            if e.midi is not None and len(chord_notes.get(round(e.beat, 6), [])) > 1:
+                e.midi = pick(chord_notes[round(e.beat, 6)])
+    for fix in args.note_fix:
+        fix_note(events, fix)
     beat0, beat1 = events[0].beat, events[-1].beat + events[-1].beats
     # The song's tempo map, from the first bar on.
     tempos = [(max(b, beat0), q) for i, (b, q) in enumerate(song.tempos)

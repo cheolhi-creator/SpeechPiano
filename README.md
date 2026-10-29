@@ -382,6 +382,9 @@ included) on the project's piano synth, 6 dB under the voice. The score's tempo 
 carry into the project, so whole songs stay in time with the piano (`--bars 1-87`).
 A lyric text that lacks a `_` hold shifts every later syllable; `--lyric-edit` fixes the
 text before it is placed (찬양의 심포니's soprano needs `"Ah (ah) 주=Ah (ah) _ _ _ 주"`).
+`--note-fix BAR:SYLLABLE=NOTE` corrects a wrong pitch in the file (its bass needs
+`"31:찬=Bb3"` and `"80:두=Bb3"`), and `--divisi top|bottom` picks the line where a staff
+splits into chords (its soprano divides in bar 21; the first note written is the lower).
 `tools/nwc_to_ly.py song.nwc -o score.ly --pdf` engraves the score as the reader sees it
 (LilyPond 2.26 in `G:\Hobby\lilypond`), with a bar number on every bar, for checking notes.
 The rules and their settings were chosen by ear: the untamed pitch model strayed
