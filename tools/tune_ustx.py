@@ -182,6 +182,95 @@ def limit_consonants(project: dict, part: dict, phonemes: list[dict], frac: floa
     return done
 
 
+ENERGY = {"name": "energy (curve)", "abbr": "ene", "type": "Curve", "min": -100, "max": 100,
+          "default_value": 0, "is_flag": False, "flag": "", "skip_output_if_default": False}
+
+
+def set_spans(project: dict, part: dict, abbr: str, values: dict[int, float]) -> None:
+    """Write `values` (tick -> value) into the part's `abbr` curve, back to 0 just outside
+    each run, keeping the curve's other points. Registers the energy expression, which
+    OpenUtau's DiffSinger renderer knows but projects don't list by default."""
+    if not values:
+        return
+    if abbr == "ene":
+        project.setdefault("expressions", {}).setdefault("ene", dict(ENERGY))
+    curve = next((c for c in part["curves"] if c["abbr"] == abbr), None)
+    if curve is None:
+        curve = {"xs": [], "ys": [], "abbr": abbr}
+        part["curves"].append(curve)
+    points = dict(zip(curve["xs"], curve["ys"]))
+    points.update({x: int(round(v)) for x, v in values.items()})
+    for x in list(values):
+        for edge in (x - GRID, x + GRID):
+            if edge not in values and edge not in points:
+                points[edge] = 0
+    keys = sorted(points)
+    curve["xs"], curve["ys"] = keys, [points[x] for x in keys]
+
+
+def speak(project: dict, part: dict, spoken: dict[int, str], k: dict) -> list[str]:
+    """Spoken or shouted notes, {position (ticks): role}: no vibrato, and in place of the
+    pitch model's curve a speech-like one around the written pitch, louder by the
+    dynamics curve (DYN, in 0.1 dB).
+      "lead"  first syllable of a shout split over notes (허 of 허이): short, accented,
+              held --spoken-lead-cents above the note.
+      "last"  its last syllable (이): falls from --spoken-last-from to --spoken-last-to
+              cents, so the shout drops about a third from 허.
+      "word"  a spoken word on its own note (a chanted line): up by --spoken-rise cents
+              over the first fifth, then down to --spoken-fall cents below.
+      ("chant", cents, db)  a note of a talking melody (nwc_to_ustx --chant): held, then
+              gliding `cents` over its last 70%, `db` louder."""
+    pitd = pitd_curve(part)
+    levels: dict[int, float] = {}
+    energy: dict[int, float] = {}
+    breath: dict[int, float] = {}
+    tension: dict[int, float] = {}
+    done = []
+    for n in part["notes"]:
+        role = spoken.get(n["position"])
+        if role is None:
+            continue
+        n["vibrato"]["length"] = 0
+        a, d = n["position"], n["duration"]
+        xs = np.arange(a, a + d, GRID)
+        t = (xs - a) / d
+        if isinstance(role, (tuple, list)) and role[0] == "fall":
+            # A shout: from the note's pitch, falling `cents` over the whole note: evenly, or
+            # quadratically (holding first, falling fast at the end).
+            glide, db = role[1], role[2]
+            target = glide * (t ** 2 if len(role) > 3 and role[3] == "quadratic" else t)
+        elif isinstance(role, (tuple, list)) and role[0] == "chant":
+            # Talking melody: the note's pitch, then a glide over the last 70% if any.
+            glide, db = role[1], role[2]
+            target = np.where(t < 0.3, 0.0, glide * (t - 0.3) / 0.7)
+        elif role == "lead":
+            target, db = np.full(len(xs), float(k["spoken_lead_cents"])), k["spoken_lead_db"]
+        elif role == "last":
+            target = k["spoken_last_from"] + (k["spoken_last_to"] - k["spoken_last_from"]) * t
+            db = k["spoken_last_db"]
+        else:
+            rise, fall = k["spoken_rise"], k["spoken_fall"]
+            target, db = np.where(t < 0.2, rise * t / 0.2, rise - (rise + fall) * (t - 0.2) / 0.8), k["spoken_word_db"]
+        add_to_curve(pitd, xs, target - sample(pitd, xs))
+        accent = db >= k["accent_db"]
+        for x in xs.tolist():
+            if db:
+                levels[int(x)] = db * 10
+            # Full voice: the variance model fades phrase ends and low notes; spoken
+            # notes keep their energy and less breath, accented ones (and, for voices with
+            # tension but no energy, more tension) most.
+            energy[int(x)] = k["accent_energy"] if accent else k["spoken_energy"]
+            breath[int(x)] = k["accent_breathiness"] if accent else k["spoken_breathiness"]
+            if accent:
+                tension[int(x)] = k["accent_tension"]
+        done.append(f"{n['lyric']}@{a}:{role}")
+    set_spans(project, part, "dyn", levels)
+    set_spans(project, part, "ene", energy)
+    set_spans(project, part, "brec", breath)
+    set_spans(project, part, "tenc", tension)
+    return done
+
+
 def add_vibrato(project: dict, part: dict, min_sec: float, if_below: float, depth: float,
                 rate_hz: float, length_pct: float, fade_in_pct: float, fade_out_pct: float) -> list[str]:
     curve = pitd_curve(part)
@@ -249,13 +338,19 @@ DEFAULTS = {
     "scoop_cents": 50, "scoop_ms": 100,
     "breath_sec": 0.35, "breath_min_rest_sec": 0.25,
     "consonant_frac": 0.5, "consonant_slur_frac": 0.3, "consonant_min_ms": 60,
+    "spoken_rise": 40, "spoken_fall": 250, "spoken_word_db": 0,
+    "spoken_lead_cents": 200, "spoken_lead_db": 9, "spoken_energy": 60, "spoken_breathiness": -40,
+    "accent_db": 9, "accent_energy": 100, "accent_breathiness": -80, "accent_tension": 60,
+    "spoken_last_from": 100, "spoken_last_to": -200, "spoken_last_db": 6,
 }
 
 
 def apply_rules(project: dict, rules=DEFAULT_RULES, log=print, phonemes: list[dict] | None = None,
-                **overrides) -> None:
+                spoken: dict[int, str] | None = None, **overrides) -> None:
     """Apply the named rules to every voice part, in the order tame, consonants, vibrato,
-    scoop, breaths. consonants needs `phonemes` (openutau_export --phonemes-json)."""
+    scoop, breaths. consonants needs `phonemes` (openutau_export --phonemes-json). Notes at
+    the `spoken` positions (ticks) are then given a spoken contour (speak()), replacing what
+    the other rules did to their pitch."""
     unknown = set(rules) - set(DEFAULT_RULES)
     if unknown:
         raise ValueError(f"unknown rules: {sorted(unknown)}")
@@ -281,6 +376,9 @@ def apply_rules(project: dict, rules=DEFAULT_RULES, log=print, phonemes: list[di
         if "breaths" in rules:
             br = add_breaths(project, part, k["breath_sec"], k["breath_min_rest_sec"])
             log(f"{part['name']}: {len(br)} breaths: {', '.join(br)}")
+        if spoken:
+            sp = speak(project, part, spoken, k)
+            log(f"{part['name']}: {len(sp)} spoken notes")
 
 
 def load(path) -> dict:

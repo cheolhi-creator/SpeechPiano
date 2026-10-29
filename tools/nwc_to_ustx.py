@@ -23,6 +23,7 @@ bottom picks the line. --singer is the voicebank's folder name under OpenUtau's 
 from __future__ import annotations
 
 import argparse
+from fractions import Fraction
 import json
 import os
 import re
@@ -45,6 +46,122 @@ EXPORTER = Path(__file__).resolve().parent / "openutau_export"
 def q(s: str) -> str:
     """YAML scalar (JSON strings are valid YAML)."""
     return json.dumps(s, ensure_ascii=False)
+
+
+KO_VOWELS = ["a", "e", "ya", "ye", "eo", "e", "yeo", "ye", "o", "wa", "we", "we", "yo", "u", "weo",
+             "we", "wi", "yu", "eu", "ui", "i"]
+
+
+def keep_h(syllable: str) -> str:
+    """A syllable starting with ㅎ and no final consonant, with its phonemes given as an
+    OpenUtau phonetic hint ("허" -> "허[h eo]"): the Korean phonemizer otherwise drops an
+    ㅎ between vowels (좋아 -> 조아), as in 허이 허이 sung without a break."""
+    code = ord(syllable) - 0xAC00
+    if len(syllable) != 1 or not 0 <= code < 11172 or code // 588 != 18 or code % 28:
+        return syllable
+    return f"{syllable}[h {KO_VOWELS[(code % 588) // 28]}]"
+
+
+def shout(notes: list[dict], spoken: dict, spec: str) -> None:
+    """Shouts split over notes (lead + last syllable): both start on `letter`, the one at
+    or above the middle of the part's shout notes, and the last syllable falls `cents`."""
+    letter, cents = spec.split(",")
+    pitch_class = chant_step(letter.strip()) % 12
+    shouts = [n for n in notes if spoken.get(n["position"]) in ("lead", "last")]
+    if not shouts:
+        return
+    tones = sorted(n["tone"] for n in shouts)
+    mid = tones[len(tones) // 2]
+    top = mid + (pitch_class - mid) % 12                     # first such pitch at or above
+    for n in shouts:
+        n["tone"] = top
+        if spoken[n["position"]] == "lead":
+            n["lyric"] = keep_h(n["lyric"])
+        if spoken[n["position"]] == "last":
+            spoken[n["position"]] = ("fall", -abs(float(cents)), 6)
+        else:
+            spoken[n["position"]] = ("fall", 0.0, 9)
+
+
+CHANT_STEPS = {"C": 0, "B": -1, "A": -3, "G": -5, "F": -7, "E": -8, "D": -10}
+
+
+def chant_step(name: str) -> int:
+    """Semitones from the chant's C: a letter at or below C ("A" = -3), with # or b, and
+    ' for the octave above ("D'" = +2)."""
+    up = name.count("'")
+    name = name.replace("'", "")
+    shift = {"#": 1, "b": -1}.get(name[1:2], 0) if len(name) > 1 else 0
+    return CHANT_STEPS[name[0]] + shift + 12 * up
+
+
+def chant(notes: list[dict], spoken: dict, spec: str, drop: float = 0, c: int | None = None) -> None:
+    """Give the chanted ("word") notes a talking melody instead of their written pitches.
+    spec maps syllables to steps: "C", a glide "C>A", "!" for an accent; "C,C>A" for a
+    syllable that repeats within one phrase (a single one takes the last step). Steps are
+    at or below C, the C nearest the part's chanted notes. With `drop` (cents) each
+    syllable falls that much more over its length, from its first step: a shouted line;
+    "C~200" sets one syllable's own drop, "C~600q" a drop that holds and then falls fast
+    (quadratic)."""
+    table = {}
+    for item in spec.split():
+        syl, steps = item.split("=")
+        table[syl] = steps.split(",")
+    chanted = [n for n in notes if spoken.get(n["position"]) == "word" and n["lyric"] in table]
+    if not chanted:
+        return
+    if c is None:
+        tones = sorted(n["tone"] for n in chanted)
+        c = round(tones[len(tones) // 2] / 12) * 12        # the C nearest the median
+    # Phrases of the chant start at its first syllable (여); repeats count within one.
+    first = spec.split()[0].split("=")[0]
+    phrase: list[dict] = []
+    phrases = [phrase]
+    for n in chanted:
+        if n["lyric"] == first and phrase:
+            phrase = []
+            phrases.append(phrase)
+        phrase.append(n)
+    for ph in phrases:
+        counts = {}
+        for n in ph:
+            counts[n["lyric"]] = counts.get(n["lyric"], 0) + 1
+        seen = {}
+        for n in ph:
+            options, total = table[n["lyric"]], counts[n["lyric"]]
+            j = seen.get(n["lyric"], 0)
+            seen[n["lyric"]] = j + 1
+            step = options[max(0, len(options) - total + j)] if j < len(options) else options[-1]
+            accent = step.startswith("!")
+            step, _, own_drop = step.partition("~")       # "C~200": this syllable's own drop
+            curve = "quadratic" if own_drop.endswith("q") else "linear"   # "~600q": hold, then fall fast
+            own_drop = own_drop.rstrip("q")
+            a, _, b = step.lstrip("!").partition(">")
+            n["tone"] = c + chant_step(a)
+            glide = (chant_step(b) - chant_step(a)) * 100 if b else 0
+            fall = abs(float(own_drop)) if own_drop else abs(drop)
+            if fall:
+                spoken[n["position"]] = ("fall", glide - fall, 12 if accent else 0, curve)
+            else:
+                spoken[n["position"]] = ("chant", glide, 12 if accent else 0)
+
+
+def shift_chant(notes: list[dict], spoken: dict, ticks: int) -> None:
+    """Move the chanted notes `ticks` later; a chanted note that would then run into the
+    next unshifted note is shortened."""
+    if not ticks:
+        return
+    chanted = {n["position"] for n in notes if isinstance(spoken.get(n["position"]), tuple)}
+    for i, n in enumerate(notes):
+        if n["position"] not in chanted:
+            continue
+        role = spoken.pop(n["position"])
+        n["position"] += ticks
+        spoken[n["position"]] = role
+        nxt = notes[i + 1] if i + 1 < len(notes) else None
+        if nxt is not None and nxt["position"] not in chanted:
+            n["duration"] = min(n["duration"], nxt["position"] - n["position"])
+    notes.sort(key=lambda n: n["position"])
 
 
 def note_midi(name: str) -> int:
@@ -99,6 +216,25 @@ def main() -> None:
                          "note; default: the chord's first note as written")
     ap.add_argument("--note-fix", action="append", default=[],
                     help="correct a wrong note in the score: BAR:SYLLABLE=NOTE, e.g. '31:찬=Bb3'")
+    ap.add_argument("--transpose", type=int, default=0,
+                    help="semitones, e.g. -12 for a tenor written in treble clef without the 8")
+    ap.add_argument("--spoken", help="syllables that are spoken or shouted (comma-separated, e.g. 허이)")
+    ap.add_argument("--spoken-bars", help="bar ranges spoken throughout, e.g. 60-63,153-156")
+    ap.add_argument("--shout", help="pitch of shouts split over notes (허이), ignoring the written pitches: "
+                                    "'E,1200' starts the first syllable on the E at or above the part's "
+                                    "shout notes and falls that many cents over the last syllable")
+    ap.add_argument("--chant-c", help="with --chant: the pitch the melody's C stands for, e.g. B3 "
+                                      "(default: the C nearest the part's chanted notes)")
+    ap.add_argument("--chant-shift", default="0",
+                    help="with --chant: start the chanted notes this much later, as a fraction of a "
+                         "whole note (1/32, 3/64, ...), so parts don't attack in perfect unison")
+    ap.add_argument("--chant-drop", type=float, default=0,
+                    help="with --chant: each syllable also falls this many cents over its length "
+                         "(1200: an octave, as a shout)")
+    ap.add_argument("--chant", help="talking melody for the --spoken-bars, per syllable, ignoring the written "
+                                    "pitches: '여=!C 호=C 와=C,C>A 기=!G>C ...' (letters at or below C, ' for above, # b, "
+                                    "> a glide, ! an accent, ~200 the syllable's own drop in cents; "
+                                    "a, b for repeats in one phrase)")
     ap.add_argument("-o", "--out", required=True)
     ap.add_argument("--wav", help="also render the project to this .wav")
     ap.add_argument("--piano", help="with --wav: also write <wav name>_piano.wav, the voice over "
@@ -132,14 +268,38 @@ def main() -> None:
     tempos = [(max(b, beat0), q) for i, (b, q) in enumerate(song.tempos)
               if b < beat1 and (i + 1 == len(song.tempos) or song.tempos[i + 1][0] > beat0)]
     bpm = tempos[0][1]
-    notes = []
+    words = set(args.spoken.split(",")) if args.spoken else set()
+    spoken_bars = [tuple(int(x) for x in r.split("-")) if "-" in r else (int(r), int(r))
+                   for r in (args.spoken_bars or "").split(",") if r]
+    notes, spoken, speaking = [], {}, False
     for e in events:
         if e.midi is None:
+            speaking = False
             continue
         lyric = "+" if e.melisma else (e.syllable or "아")
-        notes.append({"position": round((e.beat - beat0) * TICKS), "duration": round(e.beats * TICKS),
-                      "tone": e.midi, "lyric": lyric})
+        pos = round((e.beat - beat0) * TICKS)
+        # A spoken syllable's slurred continuation is spoken too.
+        speaking = (e.syllable in words) if not e.melisma else speaking
+        is_spoken = speaking or any(a <= e.bar <= b for a, b in spoken_bars)
+        dur = round(e.beats * TICKS)
+        # The Korean phonemizer takes one syllable per note: a lyric of several ("허이")
+        # becomes a sixteenth note per leading syllable and the last syllable on the rest.
+        syllables = re.findall(r"[가-힣]", lyric) if re.fullmatch(r"[가-힣]{2,}", lyric) else [lyric]
+        lead = min(TICKS // 4, dur // len(syllables)) if len(syllables) > 1 else 0
+        for k, syl in enumerate(syllables):
+            start = pos + k * lead
+            length = lead if k < len(syllables) - 1 else dur - k * lead
+            if is_spoken:
+                spoken[start] = "word" if len(syllables) == 1 else ("last" if k == len(syllables) - 1 else "lead")
+            notes.append({"position": start, "duration": length,
+                          "tone": e.midi + args.transpose, "lyric": syl})
     relyric(notes, args.relyric)
+    if args.shout:
+        shout(notes, spoken, args.shout)
+    if args.chant:
+        chant(notes, spoken, args.chant, args.chant_drop,
+              note_midi(args.chant_c) if args.chant_c else None)
+        shift_chant(notes, spoken, round(4 * TICKS * float(Fraction(args.chant_shift))))
 
     name = Path(args.out).stem
     lines = [
@@ -198,7 +358,7 @@ def main() -> None:
     print(f"{len(notes)} notes, {' / '.join(f'{q:g}' for _, q in tempos)} BPM -> {args.out}")
     if args.wav:
         rules = None if args.flat else [r for r in args.rules.split(",") if r]
-        render(args.out, args.wav, args.openutau, args.dotnet, rules)
+        render(args.out, args.wav, args.openutau, args.dotnet, rules, spoken)
         if args.piano:
             add_piano(song, args.piano.split(","), beat0, beat1, args.wav, args.piano_db)
 
@@ -236,7 +396,8 @@ def add_piano(song, staves: list[str], beat0: float, beat1: float, wav: str, db:
     return out
 
 
-def render(ustx: str, wav: str, openutau: str, dotnet: str, rules: list[str] | None = None) -> None:
+def render(ustx: str, wav: str, openutau: str, dotnet: str, rules: list[str] | None = None,
+           spoken: dict[int, str] | None = None) -> None:
     """Sing the project: flat notes if rules is None, else the voicebank's pitch model
     tuned by those tune_ustx rules (saved as <wav name>.tuned.ustx)."""
     exe = EXPORTER / "bin" / "Release" / "net10.0" / "openutau_export.exe"
@@ -262,7 +423,8 @@ def render(ustx: str, wav: str, openutau: str, dotnet: str, rules: list[str] | N
         export(Path(ustx).resolve(), "--pitch-model", "--save-ustx", str(tuned), "--save-only",
                "--phonemes-json", str(timing))
         project = tune_ustx.load(tuned)
-        tune_ustx.apply_rules(project, rules, phonemes=json.loads(timing.read_text(encoding="utf-8")))
+        tune_ustx.apply_rules(project, rules, phonemes=json.loads(timing.read_text(encoding="utf-8")),
+                              spoken=spoken)
         tune_ustx.save(project, tuned)
         export(tuned)
         print(f"-> {tuned}")
