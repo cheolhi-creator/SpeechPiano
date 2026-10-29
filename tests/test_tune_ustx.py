@@ -86,6 +86,19 @@ class TuneUstxTest(unittest.TestCase):
         assert len(done) == 1
         assert notes[0]["vibrato"]["length"] == 0 and notes[1]["vibrato"]["length"] == 55
 
+    def test_consonant_squeezed_out_of_a_short_slurred_note(self):
+        # 자 (960 ticks), a slurred 220-tick note, then 가 whose ㄱ was placed 160 ticks early.
+        p = project([note(0, 960, 59, "자"), note(960, 220, 57, "+"), note(1180, 960, 57, "가"),
+                     note(2140, 960, 57, "나")], lambda x: 0)
+        phonemes = [{"note": 1180, "index": 0, "position": 1020, "phoneme": "ko/g"},
+                    {"note": 1180, "index": 1, "position": 1180, "phoneme": "ko/a"},
+                    {"note": 2140, "index": 0, "position": 2100, "phoneme": "ko/n"}]
+        done = tune_ustx.limit_consonants(p, p["voice_parts"][0], phonemes, frac=0.5, min_ms=60, slur_frac=0.3)
+        notes = p["voice_parts"][0]["notes"]
+        self.assertEqual(len(done), 1)                          # 나's ㄴ (40 ticks) is left alone
+        self.assertEqual(notes[2]["phoneme_overrides"], [{"index": 0, "offset": 94}])   # starts 66 ticks early
+        self.assertNotIn("phoneme_overrides", notes[3])
+
     def test_tick_seconds_follows_the_tempo_map(self):
         p = {"tempos": [{"position": 0, "bpm": 120}, {"position": 1920, "bpm": 60}]}
         self.assertAlmostEqual(tune_ustx.tick_seconds(p, 0), 1 / 960)

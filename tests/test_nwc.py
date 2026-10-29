@@ -77,6 +77,39 @@ class NwcTest(unittest.TestCase):
         self.assertEqual([e.syllable for e in ev], ["Ah", None, "주", "님"])
         self.assertTrue(ev[1].melisma)
 
+    def test_lyric_edit_picks_occurrences(self):
+        from speechpiano.nwc import edit_lyrics
+        text = "높 여 심 / 높 여 심 / 높 여 심".split()
+        self.assertEqual(" ".join(edit_lyrics(text, ["높 여 심=높 _ 여 심 #2"])),
+                         "높 여 심 / 높 _ 여 심 / 높 여 심")
+        self.assertEqual(" ".join(edit_lyrics(text, ["높 여=X #1,3"])), "X 심 / 높 여 심 / X 심")
+        with self.assertRaises(ValueError):
+            edit_lyrics(text, ["높 여=X #4"])
+
+    def test_tie_keeps_its_accidental_whole_rest_fills_the_bar(self):
+        song = parse_nwctxt(r"""!NoteWorthyComposer(2.75)
+|AddStaff|Name:"B"
+|Clef|Type:Bass
+|Key|Signature:C
+|Tempo|Tempo:120|Base:Eighth
+|Note|Dur:Half|Pos:#2
+|Note|Dur:Half|Pos:2^
+|Bar
+|Key|Signature:Bb,Eb
+|Note|Dur:Whole|Pos:2
+|Bar
+|TimeSig|Signature:10/8
+|Rest|Dur:Whole
+|Bar
+|Note|Dur:4th|Pos:2
+!NoteWorthyComposer-End
+""")
+        ev = song.staff("B").events
+        # F#3, F#3 tied over the bar line and the key change (no F# in the new key), a
+        # whole rest lasting the 10/8 bar, then F3.
+        self.assertEqual([(e.midi, e.beats) for e in ev], [(54, 2.0), (54, 6.0), (None, 5.0), (53, 1.0)])
+        self.assertAlmostEqual(song.seconds(1.0), 1.0)     # 120 eighths a minute = 60 quarters
+
     def test_piano_chords_and_tempo_map(self):
         song = parse_nwctxt(r"""!NoteWorthyComposer(2.75)
 |AddStaff|Name:"RH"

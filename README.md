@@ -359,7 +359,7 @@ an OpenUtau project and, with `--wav`, sings it through OpenUtau's own engine on
 (`tools/openutau_export`, a small .NET 10 program that loads `OpenUtau.Core.dll`):
 
 ```bash
-python tools/nwc_to_ustx.py song.nwc --staff B --bars 4-12 --singer HwangMok_DS --relyric "오케 스트 라=오 케 라[s tt r a]" -o samples/diffsinger/bass.ustx --wav samples/diffsinger/bass.wav
+python tools/nwc_to_ustx.py song.nwc --staff B --bars 1-87 --singer HwangMok_DS --relyric "오케 스트 라=오 케 라[s tt r a]" -o samples/diffsinger/bass.ustx --wav samples/diffsinger/bass.wav --piano RH,LH
 ```
 
 The pitch is tuned (조교) by default, in two steps:
@@ -370,27 +370,41 @@ The pitch is tuned (조교) by default, in two steps:
    - **tame**: the model can sit a semitone or more off on short notes and dive early
      toward the next one. Each note's slow pitch is held to ±15 cents, and its vibrato
      to ±60 (less on notes too short for vibrato). Glides between notes are kept.
+   - **consonants**: the duration model can make an onset consonant very long (a
+     160 ms ㄱ took most of a 0.23 s slurred note, which then went missing). Consonants
+     are shifted later to at most 30% of a slurred note before them (50% of others).
    - **vibrato**: ±15 cents at 5.8 Hz, starting late and fading in, on long notes
      where the model has none.
    - **scoop**: phrase starts rise from 50 cents below over 100 ms.
    - **breaths**: the voicebank's breath (AP) in the 0.35 s before each phrase.
 
-The tuned project is saved as `<name>.tuned.ustx` next to the .wav, so it can be opened
-and edited in OpenUtau. `--flat` sings the untuned notes; `--rules` picks the rules.
-`--piano RH,LH` also writes `<name>_piano.wav`, the voice over those staves (chords
-included) on the project's piano synth, 6 dB under the voice. The score's tempo changes
-carry into the project, so whole songs stay in time with the piano (`--bars 1-87`).
-A lyric text that lacks a `_` hold shifts every later syllable; `--lyric-edit` fixes the
-text before it is placed (찬양의 심포니's soprano needs `"Ah (ah) 주=Ah (ah) _ _ _ 주"`).
-`--note-fix BAR:SYLLABLE=NOTE` corrects a wrong pitch in the file (its bass needs
-`"31:찬=Bb3"` and `"80:두=Bb3"`), and `--divisi top|bottom` picks the line where a staff
-splits into chords (its soprano divides in bar 21; the first note written is the lower).
-`tools/nwc_to_ly.py song.nwc -o score.ly --pdf` engraves the score as the reader sees it
-(LilyPond 2.26 in `G:\Hobby\lilypond`), with a bar number on every bar, for checking notes.
 The rules and their settings were chosen by ear: the untamed pitch model strayed
-audibly (worst on HwangMok), and vibrato at ±30 cents was too much. The pitch model is
-random, so each run differs slightly. Melisma notes and short closed syllables (악) can still come out 30-60 cents
-off when the curve itself is right: the acoustic model doesn't follow the curve there.
+audibly (worst on HwangMok), and vibrato at ±30 cents was too much. The tuned project is
+saved as `<name>.tuned.ustx` next to the .wav, to open and edit in OpenUtau. `--flat`
+sings the untuned notes; `--rules` picks the rules. The pitch model is random, so each run
+differs slightly; melisma notes and short closed syllables (악) can still come out 30-60
+cents off where the curve is right.
+
+Whole songs: the score's tempo changes carry into the project, so a part stays in time
+with `--piano RH,LH` (writes `<name>_piano.wav`, the voice over those staves on the
+project's piano synth). `tools/mix_choir.py song.nwc --part S=s.wav --part A=a.wav ...`
+mixes the parts (equal loudness, spread left to right) with or without the piano.
+
+Score problems are fixed at render time, not in the file: `--lyric-edit "old=new #N"`
+fixes the lyric text before it is placed (a missing `_` hold shifts every later
+syllable; `#N` picks occurrences), `--note-fix BAR:SYLLABLE=NOTE` a wrong pitch, and
+`--divisi top|bottom` picks the line where a staff splits into chords. 찬양의 심포니
+(`samples/score/`) needs: soprano `--divisi top --lyric-edit "Ah (ah) 주=Ah (ah) _ _ _ 주"`;
+alto `--bars 1-88 --divisi top --lyric-edit "Ah (ah) 주=Ah (ah) _ _ _ _ 주" --lyric-edit
+"높 여 심=높 _ 여 심 #2"`; bass `--note-fix "31:찬=Bb3" --note-fix "80:두=Bb3"`.
+
+Scores: `speechpiano.nwc` reads NoteWorthy 2.7x files and, through
+`speechpiano/nwc_binary.py`, the older binary formats (1.30-2.05); both 기드온의 300 용사
+files (1.75 and 2.05) decode to the same notes. `tools/nwc_export.py song.nwc -o
+song.nwctxt` writes the text form (NoteWorthy 2.7x opens it). `tools/nwc_to_ly.py song.nwc
+-o score.ly --pdf` engraves the score as the reader sees it (LilyPond 2.26 in
+`G:\Hobby\lilypond`), with a bar number on every bar; `--spoken 허이 --spoken-bars
+60-63,153-156` prints spoken or shouted notes with x noteheads.
 
 Setup (outside the repo): portable OpenUtau in `G:\Hobby\OpenUtau` with Korean voicebanks in
 `Singers\` — `HwangMok_DS` (male, low; GYUTAENG), `Leejieum_DS_008` (female; 마따따비),

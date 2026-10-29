@@ -6,10 +6,11 @@ This is the project's singing path (the KSS speech voice sang in tune but unreal
 see docs/vowel_stretch.md). -o writes the score as an OpenUtau project (flat note pitch).
 --wav also sings it with tools/openutau_export (OpenUtau's engine, on the CPU): the
 voicebank's pitch model draws the pitch curve, tools/tune_ustx.py's rules tune it (tame,
-half-depth vibrato, scoop, breaths; --rules to choose), and the tuned project is saved
-next to the .wav as <name>.tuned.ustx, to open and edit in OpenUtau. --flat sings the
-flat notes instead. --piano RH,LH also writes <name>_piano.wav: the voice over those
-staves (chords included) on the project's piano synth.
+shorter consonants after slurs, half-depth vibrato, scoop, breaths; --rules to choose),
+and the tuned project is saved next to the .wav as <name>.tuned.ustx, to open and edit
+in OpenUtau. --flat sings the flat notes instead. --piano RH,LH also writes
+<name>_piano.wav: the voice over those staves (chords included) on the project's piano
+synth.
 
 The bars are moved to the start of the project (with the song's tempo); slurred notes get
 OpenUtau's "+" (hold the previous vowel). --relyric replaces the lyrics on consecutive
@@ -257,9 +258,11 @@ def render(ustx: str, wav: str, openutau: str, dotnet: str, rules: list[str] | N
         export(Path(ustx).resolve())
     else:
         tuned = wav_path.with_suffix(".tuned.ustx")
-        export(Path(ustx).resolve(), "--pitch-model", "--save-ustx", str(tuned), "--save-only")
+        timing = wav_path.with_suffix(".phonemes.json")
+        export(Path(ustx).resolve(), "--pitch-model", "--save-ustx", str(tuned), "--save-only",
+               "--phonemes-json", str(timing))
         project = tune_ustx.load(tuned)
-        tune_ustx.apply_rules(project, rules)
+        tune_ustx.apply_rules(project, rules, phonemes=json.loads(timing.read_text(encoding="utf-8")))
         tune_ustx.save(project, tuned)
         export(tuned)
         print(f"-> {tuned}")

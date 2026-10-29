@@ -1,7 +1,7 @@
 // Render .ustx projects to .wav with OpenUtau's engine, without its GUI.
 //
 //   openutau_export <OpenUtau dir> <project.ustx> <out.wav> [--singer ID] [--pitch-model]
-//                   [--save-ustx tuned.ustx] [--save-only] [--gpu]
+//                   [--save-ustx tuned.ustx] [--save-only] [--phonemes-json PATH] [--gpu]
 //
 // The OpenUtau dir is a portable install (Singers/, Dependencies/, OpenUtau.Core.dll);
 // its assemblies and native libraries are loaded from there. ONNX inference runs on the
@@ -9,7 +9,8 @@
 // the singer of every track. --pitch-model first runs the voicebank's pitch model over every
 // note ("Load rendered pitch", Ctrl+R in the piano roll) and sings its curve instead of the
 // flat note pitch; --save-ustx writes that tuned project (--save-only: and stops there,
-// writing no .wav). Preferences are not saved.
+// writing no .wav); --phonemes-json writes where each phoneme was placed (ticks).
+// Preferences are not saved.
 using System.Collections.Concurrent;
 using OpenUtau.Core;
 using System.Reflection;
@@ -20,7 +21,7 @@ static class Program {
 
     static int Main(string[] args) {
         if (args.Length < 3) {
-            Console.Error.WriteLine("usage: openutau_export <OpenUtau dir> <project.ustx> <out.wav> [--singer ID] [--pitch-model] [--save-ustx PATH] [--save-only] [--gpu]");
+            Console.Error.WriteLine("usage: openutau_export <OpenUtau dir> <project.ustx> <out.wav> [--singer ID] [--pitch-model] [--save-ustx PATH] [--save-only] [--phonemes-json PATH] [--gpu]");
             return 2;
         }
         ouDir = Path.GetFullPath(args[0]);
@@ -31,7 +32,7 @@ static class Program {
         };
         return Exporter.Run(ouDir, Path.GetFullPath(args[1]), Path.GetFullPath(args[2]),
             OptionValue(args, "--singer"), args.Contains("--pitch-model"), OptionValue(args, "--save-ustx"),
-            args.Contains("--save-only"), args.Contains("--gpu"));
+            args.Contains("--save-only"), args.Contains("--gpu"), OptionValue(args, "--phonemes-json"));
     }
 
     static string OptionValue(string[] args, string name) {
@@ -87,7 +88,7 @@ static class Exporter {
     }
 
     public static int Run(string ouDir, string ustx, string wav, string singerId, bool pitchModel,
-            string saveUstx, bool saveOnly, bool gpu) {
+            string saveUstx, bool saveOnly, bool gpu, string phonemesJson) {
         // PathManager puts the data folder next to the running exe; point it at OpenUtau's.
         var pm = PathManager.Inst;
         typeof(PathManager).GetProperty("DataPath").SetValue(pm, ouDir);
@@ -135,6 +136,7 @@ static class Exporter {
         foreach (var part in parts) {
             Console.WriteLine($"part {part.name}: {part.notes.Count} notes, {part.phonemes.Count} phonemes");
             Console.WriteLine("  " + string.Join(" ", part.phonemes.Select(p => p.phoneme)));
+
         }
 
         if (pitchModel) {
@@ -154,6 +156,20 @@ static class Exporter {
                 Console.WriteLine($"part {part.name}: pitch model wrote {pitd.xs.Count} PITD points, " +
                     $"{pitd.ys.Min()}..{pitd.ys.Max()} cents");
             }
+        }
+        if (phonemesJson != null) {
+            // Where the phonemizer put each phoneme: for rules that adjust phoneme timing.
+            var rows = new List<string>();
+            foreach (var part in parts) {
+                foreach (var ph in part.phonemes) {
+                    // index: the phoneme's place within its note, as phoneme overrides count it.
+                    rows.Add($"{{\"part\": {part.trackNo}, \"note\": {ph.Parent.position}, \"index\": {ph.index}, " +
+                        $"\"position\": {ph.position}, \"duration\": {ph.Duration}, " +
+                        $"\"phoneme\": {System.Text.Json.JsonSerializer.Serialize(ph.phoneme)}}}");
+                }
+            }
+            File.WriteAllText(Path.GetFullPath(phonemesJson), "[\n" + string.Join(",\n", rows) + "\n]\n");
+            Console.WriteLine($"phonemes -> {phonemesJson}");
         }
         if (saveUstx != null) {
             OpenUtau.Core.Format.Ustx.Save(Path.GetFullPath(saveUstx), project);

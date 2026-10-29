@@ -7,7 +7,9 @@ as entered), durations with dots and triplets, ties, slurs, chords (split chords
 voices), lyrics (Korean set in Malgun Gothic), clefs, keys, time signatures and tempo
 marks, with a bar number on every bar for reference. Staves listed in --piano (default
 RH,LH) form a piano grand staff under the others. Grace notes, dynamics, articulations
-and text are not written. The pitch rules are the reader's (speechpiano.nwc), so this
+and text are not written. Spoken or shouted notes are printed with x noteheads: --spoken
+names their syllables (every note of a tie is marked), --spoken-bars whole bar ranges
+of the vocal staves (those not in --piano). The pitch rules are the reader's (speechpiano.nwc), so this
 shows what the singers and piano in tools/nwc_to_ustx.py were given.
 """
 from __future__ import annotations
@@ -47,9 +49,17 @@ def ly_dur(dur: str) -> str:
     return LY_DUR[flags[0]] + ("." * (2 if "DblDotted" in flags else 1 if "Dotted" in flags else 0))
 
 
-def key_command(sig: str, tonic: str) -> str:
+MAJOR_BY_SHARPS = ["c", "g", "d", "a", "e", "b", "fis", "cis"]
+MAJOR_BY_FLATS = ["c", "f", "bes", "ees", "aes", "des", "ges", "ces"]
+
+
+def key_command(sig: str, tonic: str | None) -> str:
     accs = {s[0]: ACC[s[1]] for s in sig.split(",") if len(s) == 2}
-    name = tonic[0].lower() + LY_ACC[accs.get(tonic[0], 0)]
+    if tonic:
+        name = tonic[0].lower() + LY_ACC[accs.get(tonic[0], 0)]
+    else:   # no tonic given (older files): the major key with this signature
+        sharps, flats = sum(1 for a in accs.values() if a > 0), sum(1 for a in accs.values() if a < 0)
+        name = MAJOR_BY_SHARPS[sharps] if sharps else MAJOR_BY_FLATS[flats]
     return f"\\key {name} \\major"
 
 
@@ -72,7 +82,7 @@ def lyric_words(text: str) -> str:
 
 
 class StaffWriter:
-    def __init__(self, name: str, tempo_marks: bool, lyric_edits: list[str] = ()):
+    def __init__(self, name: str, tempo_marks: bool, lyric_edits: list[str] = (), spoken: tuple = ()):
         self.name, self.tempo_marks, self.lyric_edits = name, tempo_marks, list(lyric_edits)
         self.clef, self.octave_shift = CLEF_MIDDLE["Treble"], 0
         self.key: dict[str, int] = {}
@@ -84,6 +94,12 @@ class StaffWriter:
         self.tuplet_open = False
         self.split: list | None = None  # [voice-2 chord text, beats left, voice-1 items]
         self.bar = 1
+        self.measure = "1"      # LilyPond length of a full bar, for whole (bar) rests
+        self.measure_beats = Fraction(4)
+        self.beat = Fraction(0)
+        self.spoken = spoken        # (start, end) beat spans printed as spoken (x noteheads)
+        self.tied_from: dict = {}   # staff position -> LilyPond pitch, tied from the previous note
+        self.tying: dict = {}
 
     def pitch(self, token: str) -> tuple[str, bool]:
         m = re.match(r"([#bnxv]?)(-?\d+)(\^?)", token)
@@ -91,12 +107,19 @@ class StaffWriter:
         letter0, octave0 = self.clef
         idx = LETTERS.index(letter0) + step
         letter, octv = LETTERS[idx % 7], octave0 + idx // 7
+        tie = m.group(3) == "^"
         if acc:
             self.bar_acc[(letter, octv)] = ACC[acc]
-        alter = self.bar_acc.get((letter, octv), self.key.get(letter, 0))
-        octv += self.octave_shift // 12
-        marks = "'" * (octv - 3) if octv >= 3 else "," * (3 - octv)
-        return letter.lower() + LY_ACC[alter] + marks, m.group(3) == "^"
+        elif (letter, octv) in self.tied_from:
+            # A tie carries its note's accidental over bar lines and key changes.
+            p = self.tied_from[(letter, octv)]
+        if acc or (letter, octv) not in self.tied_from:
+            alter = self.bar_acc.get((letter, octv), self.key.get(letter, 0))
+            o = octv + self.octave_shift // 12
+            p = letter.lower() + LY_ACC[alter] + ("'" * (o - 3) if o >= 3 else "," * (3 - o))
+        if tie:
+            self.tying[(letter, octv)] = p
+        return p, tie
 
     def chord(self, pos: str, dur: str) -> str:
         notes = [self.pitch(tok) for tok in pos.split(",")]
@@ -125,10 +148,13 @@ class StaffWriter:
             self.out.append(f'\\clef "{clef}"')
         elif kind == "Key":
             self.key = {s[0]: ACC[s[1]] for s in f.get("Signature", "C").split(",") if len(s) == 2}
-            self.out.append(key_command(f.get("Signature", "C"), f.get("Tonic", "C")))
+            self.out.append(key_command(f.get("Signature", "C"), f.get("Tonic")))
         elif kind == "TimeSig":
             sig = f.get("Signature", "4/4")
             self.out.append(f"\\time {ly_time(sig)}")
+            num, den = map(int, ly_time(sig).split("/"))
+            self.measure = "1" if num == den else f"{den}*{num}"
+            self.measure_beats = Fraction(4 * num, den)
         elif kind == "Tempo" and self.tempo_marks:
             base = f.get("Base", "4th")
             self.out.append(f"\\tempo {ly_dur(base)} = {f.get('Tempo', '120')}")
@@ -152,10 +178,15 @@ class StaffWriter:
             if "Triplet=First" in flags and not self.tuplet_open:
                 prefix, self.tuplet_open = "\\tuplet 3/2 { ", True
             beats = dur_beats(dur)
-            if kind == "Rest":
+            if kind == "Rest" and dur == "Whole":
+                item = "R" + self.measure      # NoteWorthy's whole rest fills the bar
+                beats = self.measure_beats
+            elif kind == "Rest":
                 item = "r" + ly_dur(dur)
             else:
                 item = self.chord(f.get("Pos", "0"), dur)
+                if any(a - 1e-6 <= self.beat < b - 1e-6 for a, b in self.spoken):
+                    item = "\\xNote " + item
                 slur = "Slur" in flags
                 if slur and not self.prev_slur:
                     item += "("
@@ -169,10 +200,12 @@ class StaffWriter:
                 v2 = self.chord(f["Pos2"], f.get("Dur2", dur))
                 beats = min(beats, beats2)
                 self.split = [v2, beats2, []]
+            self.tied_from, self.tying = self.tying, {}
             if "Triplet=End" in flags and self.tuplet_open:
                 item += " }"
                 self.tuplet_open = False
             self.emit(prefix + item, beats)
+            self.beat += beats
 
     def music(self) -> str:
         if self.slur_open:
@@ -192,7 +225,8 @@ def ly_time(sig: str) -> str:
     return {"Common": "4/4", "AllaBreve": "2/2"}.get(sig, sig)
 
 
-def convert(nwctxt: str, piano: list[str], title: str, lyric_edits: dict[str, list[str]] | None = None) -> str:
+def convert(nwctxt: str, piano: list[str], title: str, lyric_edits: dict[str, list[str]] | None = None,
+            spoken: dict[str, list] | None = None) -> str:
     staves: list[tuple[str, list]] = []
     for line in nwctxt.splitlines():
         if not line.startswith("|"):
@@ -204,7 +238,8 @@ def convert(nwctxt: str, piano: list[str], title: str, lyric_edits: dict[str, li
             staves[-1][1].append((kind, f))
     writers = []
     for i, (name, lines) in enumerate(staves):
-        w = StaffWriter(name, tempo_marks=i == 0, lyric_edits=(lyric_edits or {}).get(name, []))
+        w = StaffWriter(name, tempo_marks=i == 0, lyric_edits=(lyric_edits or {}).get(name, []),
+                        spoken=tuple((spoken or {}).get(name, ())))
         if i == 0:   # one set of tempo marks, from whichever staff holds them
             tempos = [ln for _, ls in staves for ln in ls if ln[0] == "Tempo"]
             w.tempo_marks = bool(tempos) and any(k == "Tempo" for k, _ in lines)
@@ -254,6 +289,9 @@ def main() -> None:
     ap.add_argument("--title", help="default: the file name")
     ap.add_argument("--lyric-edit", action="append", default=[],
                     help='STAFF:old=new, as nwc_to_ustx.py --lyric-edit, e.g. "S:Ah (ah) 주=Ah (ah) _ _ _ 주"')
+    ap.add_argument("--spoken", help="syllables that are spoken or shouted, printed with x noteheads "
+                                     "(comma-separated, e.g. 허이)")
+    ap.add_argument("--spoken-bars", help="bar ranges spoken on every vocal staff, e.g. 60-63,153-156")
     ap.add_argument("--pdf", action="store_true", help="also engrave the PDF with LilyPond")
     ap.add_argument("--lilypond", default=r"G:\Hobby\lilypond\lilypond-2.26.0", help="LilyPond folder")
     args = ap.parse_args()
@@ -262,7 +300,20 @@ def main() -> None:
     for e in args.lyric_edit:
         staff, rule = e.split(":", 1)
         edits.setdefault(staff, []).append(rule)
-    ly = convert(text, [s for s in args.piano.split(",") if s], args.title or Path(args.nwc).stem, edits)
+    spoken: dict[str, list] = {}
+    if args.spoken or args.spoken_bars:
+        from speechpiano.nwc import parse_nwctxt
+        words = set(args.spoken.split(",")) if args.spoken else set()
+        bars = [tuple(int(x) for x in r.split("-")) if "-" in r else (int(r), int(r))
+                for r in (args.spoken_bars or "").split(",") if r]
+        piano = set(args.piano.split(","))
+        song = parse_nwctxt(text, edits)
+        for name in song.staff_names:
+            # A tied note is one event: its span covers every note of the tie.
+            spoken[name] = [(Fraction(e.beat).limit_denominator(96), Fraction(e.beat + e.beats).limit_denominator(96))
+                            for e in song.staff(name).events if e.midi is not None and (
+                                e.syllable in words or (name not in piano and any(a <= e.bar <= b for a, b in bars)))]
+    ly = convert(text, [s for s in args.piano.split(",") if s], args.title or Path(args.nwc).stem, edits, spoken)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(ly, encoding="utf-8")

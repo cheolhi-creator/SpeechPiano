@@ -20,6 +20,9 @@ from pathlib import Path
 
 DUR_BEATS = {"Whole": 4.0, "Half": 2.0, "4th": 1.0, "8th": 0.5, "16th": 0.25, "32nd": 0.125, "64th": 0.0625}
 # MIDI note on the middle staff line, per clef.
+# Tempo marks' beat unit, as NoteWorthy writes it (Base:...), in quarter notes.
+TEMPO_BASE = {"Eighth": 0.5, "Eighth Dotted": 0.75, "Quarter": 1.0, "Quarter Dotted": 1.5,
+              "Half": 2.0, "Half Dotted": 3.0}
 CLEF_MIDDLE = {"Treble": ("B", 4), "Bass": ("D", 3), "Alto": ("C", 4), "Tenor": ("A", 3), "Percussion": ("D", 3)}
 LETTERS = "CDEFGAB"
 SEMI = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
@@ -71,12 +74,14 @@ class Song:
 
 
 def nwctxt_from_file(path: str | Path) -> str:
-    data = Path(path).read_bytes()
-    if data.startswith(b"[NWZ]"):
-        data = zlib.decompress(data[6:])
+    """The nwctxt text of a .nwc: its embedded copy (2.7x), or decoded from the binary
+    format (1.30-2.05, speechpiano.nwc_binary)."""
+    raw = Path(path).read_bytes()
+    data = zlib.decompress(raw[6:]) if raw.startswith(b"[NWZ]") else raw
     i = data.find(b"!NoteWorthyComposer")
     if i < 0:
-        raise ValueError("no nwctxt section; export the file from NoteWorthy as .nwctxt")
+        from .nwc_binary import binary_to_nwctxt
+        return binary_to_nwctxt(raw)
     return data[i:].decode("utf-8", errors="replace")
 
 
@@ -148,16 +153,22 @@ def parse_nwctxt(text: str, lyric_edits: dict[str, list[str]] | None = None) -> 
 
 
 def edit_lyrics(lyrics: list[str], rules: list[str]) -> list[str]:
-    """Replace the first run of tokens matching each rule's left side by its right side."""
+    """Replace runs of tokens matching each rule's left side by its right side: the first
+    run, or the runs listed by a trailing "#2,3" (counted as the text stands then)."""
     lyrics = list(lyrics)
     for rule in rules:
+        which = [1]
+        m = re.search(r"\s#([\d,]+)\s*$", rule)
+        if m:
+            which = [int(k) for k in m.group(1).split(",")]
+            rule = rule[:m.start()]
         old, new = (side.split() for side in rule.split("="))
-        for i in range(len(lyrics) - len(old) + 1):
-            if lyrics[i:i + len(old)] == old:
-                lyrics[i:i + len(old)] = new
-                break
-        else:
-            raise ValueError(f"lyric edit {rule!r}: {' '.join(old)} not found")
+        found = [i for i in range(len(lyrics) - len(old) + 1) if lyrics[i:i + len(old)] == old]
+        if not found or max(which) > len(found):
+            raise ValueError(f"lyric edit {rule!r}: {' '.join(old)} found {len(found)} times, wanted #{which}")
+        for k in sorted(which, reverse=True):
+            i = found[k - 1]
+            lyrics[i:i + len(old)] = new
     return lyrics
 
 
@@ -170,15 +181,21 @@ def _interpret(st: Staff, lyric_edits: list[str] = ()) -> list[tuple[float, floa
     lyrics: list[str] = []
     prev_slur = prev_tie = False
     tied_to: Event | None = None
-    open_ties: dict[int, list] = {}
+    open_ties: dict[tuple[str, int], list] = {}   # by staff position
+    bar_beats = 4.0
     for kind, f in st._lines:  # type: ignore[attr-defined]
         if kind == "Clef":
             clef = CLEF_MIDDLE.get(f.get("Type", "Treble"), CLEF_MIDDLE["Treble"])
             octave_shift = {"Octave Up": 12, "Octave Down": -12}.get(f.get("OctaveShift", ""), 0)
         elif kind == "Key":
             key = {s[0]: ACC[s[1]] for s in f.get("Signature", "C").split(",") if len(s) == 2}
+        elif kind == "TimeSig":
+            sig = f.get("Signature", "4/4")
+            num, den = {"Common": (4, 4), "AllaBreve": (2, 2)}.get(sig) or map(int, sig.split("/"))
+            bar_beats = num * 4 / den
         elif kind == "Tempo":
-            base = _beats(f["Base"]) if "Base" in f else 1.0
+            base = f.get("Base", "Quarter")
+            base = TEMPO_BASE[base] if base in TEMPO_BASE else _beats(base)
             tempos.append((beat, float(f.get("Tempo", 120)) * base))
         elif kind == "Lyric1":
             lyrics = _lyric_syllables(f.get("Text", ""))
@@ -190,12 +207,18 @@ def _interpret(st: Staff, lyric_edits: list[str] = ()) -> list[tuple[float, floa
             if "Grace" in dur.split(","):
                 continue
             b = _beats(dur)
+            if kind == "Rest" and dur == "Whole":
+                b = bar_beats          # a whole rest fills its bar, whatever the time signature
             if kind == "Rest":
                 st.events.append(Event(bar, beat, b, 0.0, 0.0, None))
                 prev_slur = prev_tie = False
                 tied_to = None
             else:
-                def pitch(token: str) -> tuple[int, bool]:
+                def pitch(token: str) -> tuple[int, bool, tuple[str, int]]:
+                    """MIDI, tied-to-next, and the staff position (letter, octave). A note
+                    tied from the previous one at the same position keeps that note's
+                    pitch: NoteWorthy carries the accidental over the tie, across bar
+                    lines and key changes."""
                     m = re.match(r"([#bnxv]?)(-?\d+)(\^?)", token)
                     acc, step = m.group(1), int(m.group(2))
                     letter0, octave0 = clef
@@ -203,8 +226,12 @@ def _interpret(st: Staff, lyric_edits: list[str] = ()) -> list[tuple[float, floa
                     letter, octv = LETTERS[idx % 7], octave0 + idx // 7
                     if acc:
                         bar_acc[(letter, octv)] = ACC[acc]
+                    held = open_ties.get((letter, octv))
+                    if not acc and held is not None and abs(held[0] + held[1] - beat) < 1e-6:
+                        return held[2], m.group(3) == "^", (letter, octv)
                     alter = bar_acc.get((letter, octv), key.get(letter, 0))
-                    return 12 * (octv + 1) + SEMI[letter] + alter + octave_shift, m.group(3) == "^"
+                    midi = 12 * (octv + 1) + SEMI[letter] + alter + octave_shift
+                    return midi, m.group(3) == "^", (letter, octv)
 
                 # A split chord (Dur2/Pos2) holds its second set for its own length;
                 # the score moves on by the shorter one.
@@ -213,20 +240,21 @@ def _interpret(st: Staff, lyric_edits: list[str] = ()) -> list[tuple[float, floa
                     b2 = _beats(f.get("Dur2", dur))
                     sets.append((f["Pos2"], b2))
                     b = min(b, b2)
+                first_midi, first_tie, first_place = pitch(f.get("Pos", "0").split(",")[0])
                 still_open = {}
                 for tokens, length in sets:
                     for tok in tokens.split(","):
-                        p, tied = pitch(tok)
-                        held = open_ties.pop(p, None)
+                        p, tied, place = pitch(tok)
+                        held = open_ties.pop(place, None)
                         if held is not None and abs(held[0] + held[1] - beat) < 1e-6:
                             held[1] += length
                         else:
                             held = [beat, length, p]
                             st.pitches.append(held)  # type: ignore[arg-type]
                         if tied:
-                            still_open[p] = held
+                            still_open[place] = held
                 open_ties = still_open
-                midi, tie = pitch(f.get("Pos", "0").split(",")[0])
+                midi, tie = first_midi, first_tie
                 if prev_tie and tied_to is not None and tied_to.midi == midi:
                     tied_to.beats += b
                 else:

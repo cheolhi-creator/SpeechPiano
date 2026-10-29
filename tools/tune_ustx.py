@@ -22,6 +22,12 @@ vibrato    long notes (>= --vibrato-min-sec) whose model curve has little regula
 scoop      the first note after a rest starts --scoop-cents low and glides up to the
            note over --scoop-ms (cosine), from the vowel onset (the note start).
 breaths    a breath note (AP) fills up to --breath-sec of each rest before a phrase.
+consonants a note's onset consonants sit in the previous note's time; the duration model
+           can make them very long (a 160 ms ㄱ took most of a 0.23 s slurred note). They
+           are squeezed toward the note start (phoneme offsets) to at most
+           max(--consonant-min-ms, --consonant-frac of the previous note), or
+           --consonant-slur-frac of it when it is a slurred continuation. Needs
+           --phonemes, the phoneme timing from openutau_export --phonemes-json.
 """
 from __future__ import annotations
 
@@ -136,6 +142,46 @@ def tame(project: dict, part: dict, cents: float, in_ms: float, out_ms: float,
     return before, after
 
 
+def limit_consonants(project: dict, part: dict, phonemes: list[dict], frac: float, min_ms: float,
+                     slur_frac: float = 0.3) -> list[str]:
+    """Onset consonants sit before their note, in the previous note's time. Where they would
+    take more than max(min_ms, frac of that note) -- slur_frac when that note is a slurred
+    continuation ("+"), whose whole point is its pitch -- squeeze them toward the note start
+    with phoneme offsets (as dragging them in OpenUtau), so the previous note keeps its vowel.
+    phonemes: where the phonemizer placed each phoneme (openutau_export --phonemes-json)."""
+    notes = {n["position"]: n for n in part["notes"]}
+    ends = {n["position"] + n["duration"]: n for n in part["notes"]}
+    by_note: dict[int, list[dict]] = {}
+    for ph in phonemes:
+        if ph.get("part", part.get("track_no", 0)) == part.get("track_no", 0):
+            by_note.setdefault(ph["note"], []).append(ph)
+    done = []
+    for pos, phs in sorted(by_note.items()):
+        n, prev = notes.get(pos), ends.get(pos)
+        if n is None or prev is None or prev["lyric"] == "AP":
+            continue
+        onset = [ph for ph in phs if ph["position"] < pos]
+        if not onset:
+            continue
+        span = pos - min(ph["position"] for ph in onset)
+        f = slur_frac if prev["lyric"].startswith("+") else frac
+        allowed = max(min_ms / 1000 / tick_seconds(project, pos), f * prev["duration"])
+        if span <= allowed:
+            continue
+        overrides = n.setdefault("phoneme_overrides", [])
+        for ph in onset:
+            new = pos - (pos - ph["position"]) * allowed / span
+            o = next((o for o in overrides if o.get("index") == ph["index"]), None)
+            if o is None:
+                o = {"index": ph["index"]}
+                overrides.append(o)
+            o["offset"] = int(round(new - ph["position"]))
+        sec = tick_seconds(project, pos)
+        done.append(f"{n['lyric']}@{pos} ({span * sec * 1000:.0f} -> {allowed * sec * 1000:.0f} ms"
+                    f"{', after a slur' if prev['lyric'].startswith('+') else ''})")
+    return done
+
+
 def add_vibrato(project: dict, part: dict, min_sec: float, if_below: float, depth: float,
                 rate_hz: float, length_pct: float, fade_in_pct: float, fade_out_pct: float) -> list[str]:
     curve = pitd_curve(part)
@@ -193,7 +239,7 @@ def add_breaths(project: dict, part: dict, breath_sec: float, min_rest_sec: floa
     return [f"AP@{b['position']} ({b['duration'] * tick_seconds(project, b['position']):.2f}s)" for b in added]
 
 
-DEFAULT_RULES = ("tame", "vibrato", "scoop", "breaths")
+DEFAULT_RULES = ("tame", "consonants", "vibrato", "scoop", "breaths")
 # Chosen by ear on 찬양의 심포니 (HwangMok bass, Lee Jieum soprano); vibrato at half the
 # first try's ±30 cents.
 DEFAULTS = {
@@ -202,11 +248,14 @@ DEFAULTS = {
     "vibrato_length": 55, "vibrato_in": 35, "vibrato_out": 15,
     "scoop_cents": 50, "scoop_ms": 100,
     "breath_sec": 0.35, "breath_min_rest_sec": 0.25,
+    "consonant_frac": 0.5, "consonant_slur_frac": 0.3, "consonant_min_ms": 60,
 }
 
 
-def apply_rules(project: dict, rules=DEFAULT_RULES, log=print, **overrides) -> None:
-    """Apply the named rules to every voice part, in the order tame, vibrato, scoop, breaths."""
+def apply_rules(project: dict, rules=DEFAULT_RULES, log=print, phonemes: list[dict] | None = None,
+                **overrides) -> None:
+    """Apply the named rules to every voice part, in the order tame, consonants, vibrato,
+    scoop, breaths. consonants needs `phonemes` (openutau_export --phonemes-json)."""
     unknown = set(rules) - set(DEFAULT_RULES)
     if unknown:
         raise ValueError(f"unknown rules: {sorted(unknown)}")
@@ -215,6 +264,13 @@ def apply_rules(project: dict, rules=DEFAULT_RULES, log=print, **overrides) -> N
         if "tame" in rules:
             b, a = tame(project, part, k["tame_cents"], k["tame_in_ms"], k["tame_out_ms"], k["tame_center_cents"])
             log(f"{part['name']}: tamed, largest in-note deviation {b:.0f} -> {a:.0f} cents")
+        if "consonants" in rules:
+            if phonemes is None:
+                log(f"{part['name']}: consonants skipped (no phoneme timing)")
+            else:
+                c = limit_consonants(project, part, phonemes, k["consonant_frac"], k["consonant_min_ms"],
+                                     k["consonant_slur_frac"])
+                log(f"{part['name']}: consonants shortened before {len(c)} notes: {', '.join(c)}")
         if "vibrato" in rules:
             v = add_vibrato(project, part, k["vibrato_min_sec"], k["vibrato_if_below"], k["vibrato_depth"],
                             k["vibrato_rate"], k["vibrato_length"], k["vibrato_in"], k["vibrato_out"])
@@ -241,12 +297,15 @@ def main() -> None:
     ap.add_argument("out")
     ap.add_argument("--rules", default=",".join(DEFAULT_RULES),
                     help="comma-separated, from: " + ", ".join(DEFAULT_RULES) + " (default: all)")
+    ap.add_argument("--phonemes", help="phoneme timing JSON (openutau_export --phonemes-json), for consonants")
     for name, value in DEFAULTS.items():
         ap.add_argument("--" + name.replace("_", "-"), type=float, default=value)
     args = ap.parse_args()
     project = load(args.ustx)
     rules = [r for r in args.rules.split(",") if r]
-    apply_rules(project, rules, **{name: getattr(args, name) for name in DEFAULTS})
+    import json
+    phonemes = json.loads(Path(args.phonemes).read_text(encoding="utf-8")) if args.phonemes else None
+    apply_rules(project, rules, phonemes=phonemes, **{name: getattr(args, name) for name in DEFAULTS})
     save(project, args.out)
     print(f"-> {args.out}")
 
