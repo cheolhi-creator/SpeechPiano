@@ -144,12 +144,26 @@ static class Exporter {
                 // Runs the pitch model off the UI thread, then posts one PITD curve edit to it.
                 var load = Task.Run(() => new OpenUtau.Core.Editing.LoadRenderedPitch()
                     .Run(project, part, new List<OpenUtau.Core.Ustx.UNote>(), DocManager.Inst));
-                bool ok = Pump(() => load.IsCompleted, TimeSpan.FromMinutes(10))
-                    && Pump(() => part.curves.Any(c => c.abbr == OpenUtau.Core.Format.Ustx.PITD && c.xs.Count > 0),
-                        TimeSpan.FromMinutes(1))
-                    && Pump(() => PhrasesReady(part), TimeSpan.FromMinutes(5));
+                // Generous waits: with several parts, earlier parts' renders share the CPU.
+                string stage = "the pitch model";
+                bool ok = Pump(() => load.IsCompleted, TimeSpan.FromMinutes(30));
+                if (ok && load.IsFaulted && load.Exception.ToString().Contains("no pitch predictor")) {
+                    // Voicebanks without a pitch model (POTG) sing OpenUtau's note-to-note pitch.
+                    Console.WriteLine($"part {part.name}: the singer has no pitch model; notes' own pitch");
+                    continue;
+                }
+                if (ok && !load.IsFaulted) {
+                    stage = "the PITD curve edit";
+                    ok = Pump(() => part.curves.Any(c => c.abbr == OpenUtau.Core.Format.Ustx.PITD && c.xs.Count > 0),
+                        TimeSpan.FromMinutes(10));
+                }
+                if (ok && !load.IsFaulted) {
+                    stage = "the phrases";
+                    ok = Pump(() => PhrasesReady(part), TimeSpan.FromMinutes(30));
+                }
                 if (!ok || load.IsFaulted) {
-                    Console.Error.WriteLine($"pitch model failed on part {part.name}: {load.Exception}");
+                    Console.Error.WriteLine($"pitch model failed on part {part.name} " +
+                        $"({(load.IsFaulted ? load.Exception.ToString() : "timed out waiting for " + stage)})");
                     return 1;
                 }
                 var pitd = part.curves.First(c => c.abbr == OpenUtau.Core.Format.Ustx.PITD);

@@ -92,7 +92,7 @@ class StaffWriter:
         self.slur_open = False
         self.prev_slur = False
         self.tuplet_open = False
-        self.split: list | None = None  # [voice-2 chord text, beats left, voice-1 items]
+        self.split: dict | None = None  # an open block of split-chord voices (start_split)
         self.bar = 1
         self.measure = "1"      # LilyPond length of a full bar, for whole (bar) rests
         self.measure_beats = Fraction(4)
@@ -129,16 +129,40 @@ class StaffWriter:
         inner = " ".join(p + ("~" if tie else "") for p, tie in notes)
         return f"<{inner}>{ly_dur(dur)}"
 
-    def emit(self, item: str, beats: Fraction) -> None:
-        if self.split is not None:
-            self.split[2].append(item)
-            self.split[1] -= beats
-            if self.split[1] <= 0:
-                v2, _, v1 = self.split
-                self.split = None
-                self.out.append("<< { " + " ".join(v1) + " } \\\\ { " + v2 + " } >>")
+    def start_split(self, item: str, beats: Fraction) -> None:
+        """A split chord's second set (Dur2/Pos2) sounds in a voice of its own, from now
+        for its own length. One that starts while another still sounds (NoteWorthy's
+        RestChords overlap) gets the next free voice; gaps are spacer rests."""
+        now, end = self.beat, self.beat + beats
+        if self.split is None:
+            self.split = {"start": now, "end": end, "main": [], "voices": [[[item], end]]}
+            return
+        sp = self.split
+        for voice in sp["voices"]:
+            if voice[1] <= now:
+                if voice[1] < now:
+                    voice[0].append(spacer(now - voice[1]))
+                voice[0].append(item)
+                voice[1] = end
+                break
         else:
+            sp["voices"].append([([spacer(now - sp["start"])] if now > sp["start"] else []) + [item], end])
+        sp["end"] = max(sp["end"], end)
+
+    def emit(self, item: str, beats: Fraction) -> None:
+        sp = self.split
+        if sp is None:
             self.out.append(item)
+            return
+        sp["main"].append(item)
+        if self.beat + beats >= sp["end"]:
+            self.split = None
+            voices = [" ".join(sp["main"])]
+            for items, end in sp["voices"]:
+                if end < sp["end"]:
+                    items.append(spacer(sp["end"] - end))
+                voices.append(" ".join(items))
+            self.out.append("<< { " + " } \\\\ { ".join(voices) + " } >>")
 
     def feed(self, kind: str, f: dict[str, str]) -> None:
         if kind == "Clef":
@@ -186,8 +210,8 @@ class StaffWriter:
             if kind == "Rest" and dur == "Whole":
                 item = "R" + self.measure      # NoteWorthy's whole rest fills the bar
                 beats = self.measure_beats
-            elif kind == "Rest":
-                item = "r" + ly_dur(dur)
+            elif kind in ("Rest", "RestChord"):
+                item = "r" + ly_dur(dur)       # a RestChord's notes are in Pos2, below
             else:
                 item = self.chord(f.get("Pos", "0"), dur)
                 if any(a - 1e-6 <= self.beat < b - 1e-6 for a, b in self.spoken):
@@ -203,8 +227,12 @@ class StaffWriter:
             if kind != "Rest" and "Pos2" in f:
                 beats2 = dur_beats(f.get("Dur2", dur))
                 v2 = self.chord(f["Pos2"], f.get("Dur2", dur))
-                beats = min(beats, beats2)
-                self.split = [v2, beats2, []]
+                # The longer set is held in a voice of its own; the shorter one moves on.
+                if beats2 >= beats:
+                    self.start_split(v2, beats2)
+                else:
+                    self.start_split(item, beats)
+                    item, beats = v2, beats2
             self.tied_from, self.tying = self.tying, {}
             if "Triplet=End" in flags and self.tuplet_open:
                 item += " }"
@@ -224,6 +252,11 @@ class StaffWriter:
         if line:
             lines.append("  " + " ".join(line))
         return "\n".join(lines)
+
+
+def spacer(beats: Fraction) -> str:
+    """An invisible rest of that many quarter notes."""
+    return f"s1*{Fraction(beats) / 4}"
 
 
 def ly_time(sig: str) -> str:

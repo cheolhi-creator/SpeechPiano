@@ -19,6 +19,8 @@ notes; a lyric may carry an OpenUtau phonetic hint in brackets, e.g. 라[s tt r 
 missing "_" hold shifts every later syllable). --note-fix corrects a wrong pitch in the
 score (BAR:SYLLABLE=NOTE). Where a staff splits into chords (divisi), --divisi top or
 bottom picks the line. --singer is the voicebank's folder name under OpenUtau's Singers directory.
+--english sings a lyric mixing English and Korean: the English syllables go on a second track
+with OpenUtau's DiffSinger English phonemizer, same voice (HwangMok and Lee Jieum have English).
 """
 from __future__ import annotations
 
@@ -40,6 +42,7 @@ import tune_ustx  # noqa: E402
 
 TICKS = 480  # per quarter note
 KOREAN_DIFFSINGER = "OpenUtau.Core.DiffSinger.DiffSingerKoreanPhonemizer"
+ENGLISH_DIFFSINGER = "OpenUtau.Core.DiffSinger.DiffSingerEnglishPhonemizer"
 EXPORTER = Path(__file__).resolve().parent / "openutau_export"
 
 
@@ -207,6 +210,10 @@ def main() -> None:
     ap.add_argument("--bars", required=True, help="first-last, e.g. 4-12")
     ap.add_argument("--singer", required=True, help="voicebank folder name under OpenUtau/Singers")
     ap.add_argument("--phonemizer", default=KOREAN_DIFFSINGER)
+    ap.add_argument("--english", nargs="?", const=ENGLISH_DIFFSINGER,
+                    help="also sing English syllables: they go on a second track with this phonemizer "
+                         "(default DiffSingerEnglishPhonemizer); needs a voicebank with English, "
+                         "e.g. \"POTG DS 4.0\"")
     ap.add_argument("--relyric", action="append", default=[])
     ap.add_argument("--lyric-edit", action="append", default=[],
                     help="fix the staff's lyric text before syllables are placed (e.g. holds it lacks): "
@@ -271,15 +278,21 @@ def main() -> None:
     words = set(args.spoken.split(",")) if args.spoken else set()
     spoken_bars = [tuple(int(x) for x in r.split("-")) if "-" in r else (int(r), int(r))
                    for r in (args.spoken_bars or "").split(",") if r]
-    notes, spoken, speaking = [], {}, False
+    # --relyric works on the score's notes, before a note of several syllables is split.
+    lyrics = [{"lyric": "+" if e.melisma else (e.syllable or "아")} for e in events if e.midi is not None]
+    relyric(lyrics, args.relyric)
+    lyrics = iter(n["lyric"] for n in lyrics)
+    notes, spoken, speaking, track = [], {}, False, 0
     for e in events:
         if e.midi is None:
             speaking = False
             continue
-        lyric = "+" if e.melisma else (e.syllable or "아")
+        lyric = next(lyrics)
         pos = round((e.beat - beat0) * TICKS)
         # A spoken syllable's slurred continuation is spoken too.
         speaking = (e.syllable in words) if not e.melisma else speaking
+        if args.english and not e.melisma:
+            track = 1 if re.match(r"[A-Za-z]", lyric) else 0   # a slur stays on its syllable's track
         is_spoken = speaking or any(a <= e.bar <= b for a, b in spoken_bars)
         dur = round(e.beats * TICKS)
         # The Korean phonemizer takes one syllable per note: a lyric of several ("허이")
@@ -292,8 +305,7 @@ def main() -> None:
             if is_spoken:
                 spoken[start] = "word" if len(syllables) == 1 else ("last" if k == len(syllables) - 1 else "lead")
             notes.append({"position": start, "duration": length,
-                          "tone": e.midi + args.transpose, "lyric": syl})
-    relyric(notes, args.relyric)
+                          "tone": e.midi + args.transpose, "lyric": syl, "track": track})
     if args.shout:
         shout(notes, spoken, args.shout)
     if args.chant:
@@ -320,19 +332,43 @@ def main() -> None:
         *[line for b, q in tempos
           for line in (f"- position: {round((b - beat0) * TICKS)}", f"  bpm: {q:g}")],
         "tracks:",
-        f"- singer: {q(args.singer)}",
-        f"  phonemizer: {args.phonemizer}",
-        "  renderer_settings:",
-        "    renderer: DIFFSINGER",
-        f"  track_name: {q(args.staff)}",
-        "  mute: false",
-        "  solo: false",
-        "  volume: 0",
-        "  pan: 0",
-        "voice_parts:",
-        f"- name: {q(args.staff)}",
+    ]
+    # Track 0 sings Korean; with --english, track 1 sings the English syllables.
+    phonemizers = [args.phonemizer] + ([args.english] if args.english else [])
+    names = [args.staff, f"{args.staff} (English)"]
+    for t, phonemizer in enumerate(phonemizers):
+        lines += [
+            f"- singer: {q(args.singer)}",
+            f"  phonemizer: {phonemizer}",
+            "  renderer_settings:",
+            "    renderer: DIFFSINGER",
+            f"  track_name: {q(names[t])}",
+            "  mute: false",
+            "  solo: false",
+            "  volume: 0",
+            "  pan: 0",
+        ]
+    lines.append("voice_parts:")
+    for t in range(len(phonemizers)):
+        if any(n["track"] == t for n in notes):     # an empty part never gets phrases to render
+            lines += part_lines(names[t], t, [n for n in notes if n["track"] == t])
+    lines += ["wave_parts: []", ""]
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.out).write_text("\n".join(lines), encoding="utf-8")
+    print(f"{len(notes)} notes, {' / '.join(f'{q:g}' for _, q in tempos)} BPM -> {args.out}")
+    if args.wav:
+        rules = None if args.flat else [r for r in args.rules.split(",") if r]
+        render(args.out, args.wav, args.openutau, args.dotnet, rules, spoken)
+        if args.piano:
+            add_piano(song, args.piano.split(","), beat0, beat1, args.wav, args.piano_db)
+
+
+def part_lines(name: str, track: int, notes: list[dict]) -> list[str]:
+    """One voice part of the .ustx, on that track, starting at the project start."""
+    lines = [
+        f"- name: {q(name)}",
         "  comment: ''",
-        "  track_no: 0",
+        f"  track_no: {track}",
         "  position: 0",
         "  notes:",
     ]
@@ -352,15 +388,7 @@ def main() -> None:
             "    phoneme_expressions: []",
             "    phoneme_overrides: []",
         ]
-    lines += ["  curves: []", "wave_parts: []", ""]
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out).write_text("\n".join(lines), encoding="utf-8")
-    print(f"{len(notes)} notes, {' / '.join(f'{q:g}' for _, q in tempos)} BPM -> {args.out}")
-    if args.wav:
-        rules = None if args.flat else [r for r in args.rules.split(",") if r]
-        render(args.out, args.wav, args.openutau, args.dotnet, rules, spoken)
-        if args.piano:
-            add_piano(song, args.piano.split(","), beat0, beat1, args.wav, args.piano_db)
+    return lines + ["  curves: []"]
 
 
 def add_piano(song, staves: list[str], beat0: float, beat1: float, wav: str, db: float = -6) -> Path:
@@ -419,12 +447,25 @@ def render(ustx: str, wav: str, openutau: str, dotnet: str, rules: list[str] | N
         export(Path(ustx).resolve())
     else:
         tuned = wav_path.with_suffix(".tuned.ustx")
-        timing = wav_path.with_suffix(".phonemes.json")
-        export(Path(ustx).resolve(), "--pitch-model", "--save-ustx", str(tuned), "--save-only",
-               "--phonemes-json", str(timing))
-        project = tune_ustx.load(tuned)
-        tune_ustx.apply_rules(project, rules, phonemes=json.loads(timing.read_text(encoding="utf-8")),
-                              spoken=spoken)
+        source = tune_ustx.load(ustx)
+        # Each part gets the pitch model and the rules in a project of its own (with several
+        # parts the exporter can miss a later part's pitch curve), then they are joined again.
+        merged = None
+        for k, part in enumerate(source["voice_parts"]):
+            single = wav_path.with_suffix(f".part{k}.ustx")
+            tune_ustx.save(dict(source, voice_parts=[part]), single)
+            timing = wav_path.with_suffix(".phonemes.json" if k == 0 else f".part{k}.phonemes.json")
+            export(single, "--pitch-model", "--save-ustx", str(single), "--save-only",
+                   "--phonemes-json", str(timing))
+            project = tune_ustx.load(single)
+            tune_ustx.apply_rules(project, rules, phonemes=json.loads(timing.read_text(encoding="utf-8")),
+                                  spoken=spoken)
+            single.unlink()
+            if merged is None:
+                merged = project
+            else:
+                merged["voice_parts"] += project["voice_parts"]
+        project = merged
         tune_ustx.save(project, tuned)
         export(tuned)
         print(f"-> {tuned}")

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -381,8 +382,19 @@ def apply_rules(project: dict, rules=DEFAULT_RULES, log=print, phonemes: list[di
             log(f"{part['name']}: {len(sp)} spoken notes")
 
 
+class _Loader(yaml.SafeLoader):
+    """YAML 1.1 reads on/off/yes/no as booleans; OpenUtau writes the lyric "on" unquoted."""
+
+
+_Loader.yaml_implicit_resolvers = {
+    k: [(tag, rx) for tag, rx in v if tag != "tag:yaml.org,2002:bool"]
+    for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()}
+_Loader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+                              list("tTfF"))
+
+
 def load(path) -> dict:
-    return yaml.safe_load(Path(path).read_text(encoding="utf-8-sig"))
+    return yaml.load(Path(path).read_text(encoding="utf-8-sig"), Loader=_Loader)
 
 
 def save(project: dict, path) -> None:

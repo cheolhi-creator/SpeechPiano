@@ -209,7 +209,7 @@ def _interpret(st: Staff, lyric_edits: list[str] = ()) -> list[tuple[float, floa
             b = _beats(dur)
             if kind == "Rest" and dur == "Whole":
                 b = bar_beats          # a whole rest fills its bar, whatever the time signature
-            if kind == "Rest":
+            if kind == "Rest" or (kind == "RestChord" and "Pos2" not in f):
                 st.events.append(Event(bar, beat, b, 0.0, 0.0, None))
                 prev_slur = prev_tie = False
                 tied_to = None
@@ -235,12 +235,13 @@ def _interpret(st: Staff, lyric_edits: list[str] = ()) -> list[tuple[float, floa
 
                 # A split chord (Dur2/Pos2) holds its second set for its own length;
                 # the score moves on by the shorter one.
-                sets = [(f.get("Pos", "0"), b)]
+                # A RestChord is a rest in one voice over notes (Pos2) in the other.
+                sets = [] if kind == "RestChord" else [(f.get("Pos", "0"), b)]
                 if "Pos2" in f:
                     b2 = _beats(f.get("Dur2", dur))
                     sets.append((f["Pos2"], b2))
                     b = min(b, b2)
-                first_midi, first_tie, first_place = pitch(f.get("Pos", "0").split(",")[0])
+                first_midi, first_tie, first_place = pitch(sets[0][0].split(",")[0])
                 still_open = {}
                 for tokens, length in sets:
                     for tok in tokens.split(","):
