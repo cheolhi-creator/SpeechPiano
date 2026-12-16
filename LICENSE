@@ -1,0 +1,15 @@
+Copyright (c) 2026 cheolhi-creator. All rights reserved.
+
+This repository is made available solely for review and evaluation. Except as stated below, or as required by law or by
+GitHub's Terms of Service, no permission is granted to use, copy, modify,
+distribute, sublicense, or create derivative works from this code for any
+other purpose without prior written permission from the author.
+
+Exception: speechpiano/nwc_binary.py was written with reference to the parser
+in nwc-viewer (https://github.com/zz85/nwc-viewer), which is published under
+the GNU General Public License, version 2. This file is excluded from the
+notice above. No license claim is made for it here, and nothing in this notice
+restricts any rights or obligations that may apply to it under the GPL.
+
+Third-party datasets, models and tools referenced here remain under their own
+licenses. See THIRD_PARTY_NOTICES.md.

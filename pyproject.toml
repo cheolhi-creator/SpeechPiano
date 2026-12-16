@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "speechpiano"
 version = "0.1.0"
-description = "A from-scratch rule-based (formant) text-to-speech library"
+description = "Formant and neural text-to-speech in English and Korean, with speech-to-piano and score-to-singing tools"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = ["numpy"]

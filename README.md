@@ -13,6 +13,13 @@ normalization, pronunciation, rule-based prosody):
 
 Both backends also speak Korean (see [Korean](#korean)).
 
+> **Note:** datasets and trained weights are not included in this repository. The formant
+> backend (`TTS`) works on a fresh clone; `NeuralTTS()` needs acoustic and vocoder weights
+> under `data/` and raises `FileNotFoundError` without them.
+
+This repository is shared for review only: see [LICENSE](LICENSE) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Formant backend
 
 ```python
